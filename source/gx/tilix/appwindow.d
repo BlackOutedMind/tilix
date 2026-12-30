@@ -28,8 +28,11 @@ import gtkc.giotypes : GApplicationFlags;
 
 import gdkpixbuf.Pixbuf;
 
+import gdk.Display;
 import gdk.Event;
+import gdk.FrameClock;
 import gdk.Keysyms;
+import gdk.MonitorG;
 import gdk.RGBA;
 import gdk.Screen;
 import gdk.Visual;
@@ -93,6 +96,7 @@ import vte.Terminal;
 import gx.gtk.actions;
 import gx.gtk.cairo;
 import gx.gtk.dialog;
+import gx.gtk.layershell;
 import gx.gtk.threads;
 import gx.gtk.util;
 import gx.i18n.l10n;
@@ -183,6 +187,9 @@ private:
 
     // True if window is in quake mode
     bool _quake;
+
+    // True if the quake window is a Wayland layer surface
+    bool _layerShell;
 
     // True if window is being destroyed
     bool _destroyed;
@@ -476,7 +483,7 @@ private:
 
         registerActionWithSettings(this, "win", ACTION_WIN_FULLSCREEN, gsShortcuts, delegate(GVariant value, SimpleAction sa) {
             trace("Setting fullscreen");
-            if (getWindow() !is null && ((getWindow().getState() & GdkWindowState.FULLSCREEN) == GdkWindowState.FULLSCREEN)) {
+            if (isFullscreen()) {
                 unfullscreen();
                 sa.setState(new GVariant(false));
             } else {
@@ -1223,6 +1230,7 @@ private:
             fullscreen();
         } else if (isQuake()) {
             moveAndSizeQuake();
+            if (_layerShell) checkLayerShellMonitor();
             applyPreference(SETTINGS_QUAKE_KEEP_ON_TOP_KEY);
             trace("Focus terminal");
             activateFocus();
@@ -1302,7 +1310,7 @@ private:
 
     void applyPreference(string key) {
         switch(key) {
-            case SETTINGS_QUAKE_WIDTH_PERCENT_KEY, SETTINGS_QUAKE_HEIGHT_PERCENT_KEY, SETTINGS_QUAKE_ACTIVE_MONITOR_KEY, SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY, SETTINGS_QUAKE_ALIGNMENT_KEY:
+            case SETTINGS_QUAKE_WIDTH_PERCENT_KEY, SETTINGS_QUAKE_HEIGHT_PERCENT_KEY, SETTINGS_QUAKE_ACTIVE_MONITOR_KEY, SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY, SETTINGS_QUAKE_ALIGNMENT_KEY, SETTINGS_QUAKE_WINDOW_POSITION_KEY:
                 if (isQuake) {
                     moveAndSizeQuake();
                 }
@@ -1349,6 +1357,10 @@ private:
     }
 
     void moveAndSizeQuake() {
+        if (_layerShell) {
+            layoutLayerShell();
+            return;
+        }
         if (getWindow() is null) return;
         GdkRectangle rect;
         getQuakePosition(rect);
@@ -1361,47 +1373,95 @@ private:
         }
     }
 
+    /**
+     * Position and size the quake window when it is a Wayland layer surface. The
+     * compositor does the positioning based on the edges the window is anchored to.
+     */
+    void layoutLayerShell() {
+        Display display = Display.getDefault();
+        MonitorG monitor = null;
+        if (!gsSettings.getBoolean(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY)) {
+            int index = gsSettings.getInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY);
+            if (index >= 0 && index < display.getNMonitors()) {
+                monitor = display.getMonitor(index);
+            }
+        }
+        setLayerShellMonitor(this, monitor);
+
+        // When the compositor picks the monitor, it is only known once the window is visible
+        if (monitor is null && getWindow() !is null) monitor = display.getMonitorAtWindow(getWindow());
+        if (monitor is null) monitor = display.getMonitor(0);
+        if (monitor is null) return;
+        GdkRectangle rect;
+        monitor.getGeometry(rect);
+
+        int widthPercent = gsSettings.getInt(SETTINGS_QUAKE_WIDTH_PERCENT_KEY);
+        int heightPercent = gsSettings.getInt(SETTINGS_QUAKE_HEIGHT_PERCENT_KEY);
+        string alignment = gsSettings.getString(SETTINGS_QUAKE_ALIGNMENT_KEY);
+        bool bottom = gsSettings.getString(SETTINGS_QUAKE_WINDOW_POSITION_KEY) == SETTINGS_QUAKE_WINDOW_POSITION_VALUES[1];
+        bool fillWidth = _layerFullscreen || widthPercent >= 100;
+        bool fillHeight = _layerFullscreen || heightPercent >= 100;
+
+        // Anchoring opposite edges stretches the window between them, anchoring neither centers it
+        setLayerShellAnchor(this, LayerShellEdge.LEFT, fillWidth || alignment == SETTINGS_QUAKE_ALIGNMENT_LEFT_VALUE);
+        setLayerShellAnchor(this, LayerShellEdge.RIGHT, fillWidth || alignment == SETTINGS_QUAKE_ALIGNMENT_RIGHT_VALUE);
+        setLayerShellAnchor(this, LayerShellEdge.TOP, fillHeight || !bottom);
+        setLayerShellAnchor(this, LayerShellEdge.BOTTOM, fillHeight || bottom);
+        setLayerShellExclusiveZone(this, _layerFullscreen ? -1 : 0);
+        setLayerShellLayer(this, _layerFullscreen ? LayerShellLayer.OVERLAY : LayerShellLayer.TOP);
+
+        int width = fillWidth ? -1 : rect.width * widthPercent / 100;
+        int height = fillHeight ? -1 : rect.height * heightPercent / 100;
+        tracef("Quake layer surface: monitor=%dx%d, width=%d, height=%d", rect.width, rect.height, width, height);
+        setSizeRequest(width, height);
+        // Needed for gtk-layer-shell to pick up a smaller size request
+        resize(1, 1);
+    }
+
+    /**
+     * Layout again if the compositor put the window on a different monitor
+     * than the one the size was calculated for.
+     */
+    void checkLayerShellMonitor() {
+        if (Display.getDefault().getNMonitors() < 2) return;
+        // The compositor reports the monitor around the time the first frames are drawn
+        int frames = 0;
+        addTickCallback(delegate(Widget, FrameClock) {
+            layoutLayerShell();
+            return ++frames < LAYER_SHELL_MONITOR_FRAMES;
+        });
+    }
+
+    /**
+     * Calculate the position of the quake window under X11
+     */
     void getQuakePosition(out GdkRectangle rect) {
-        bool wayland = isWayland(this);
         Screen screen = getScreen();
 
         int monitor = screen.getPrimaryMonitor();
-        if (!wayland) {
-            if (gsSettings.getBoolean(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY)) {
-                int x, y = 0;
-                GdkModifierType mask;
-                Screen tempScreen;
-                screen.getDisplay().getPointer(tempScreen, x, y, mask);
-                if (tempScreen !is null) {
-                    monitor = tempScreen.getMonitorAtPoint(x, y);
-                } else if (screen.getActiveWindow() !is null) {
-                    monitor = screen.getMonitorAtWindow(screen.getActiveWindow());
-                }
+        if (gsSettings.getBoolean(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY)) {
+            int x, y = 0;
+            GdkModifierType mask;
+            Screen tempScreen;
+            screen.getDisplay().getPointer(tempScreen, x, y, mask);
+            if (tempScreen !is null) {
+                monitor = tempScreen.getMonitorAtPoint(x, y);
+            } else if (screen.getActiveWindow() !is null) {
+                monitor = screen.getMonitorAtWindow(screen.getActiveWindow());
+            }
+        } else {
+            int altMonitor = gsSettings.getInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY);
+            if (altMonitor>=0 && altMonitor < getScreen().getNMonitors()) {
+                monitor = altMonitor;
             } else {
-                int altMonitor = gsSettings.getInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY);
-                if (altMonitor>=0 && altMonitor < getScreen().getNMonitors()) {
-                    monitor = altMonitor;
-                } else {
-                    monitor = getScreen().getPrimaryMonitor();
-                }
+                monitor = getScreen().getPrimaryMonitor();
             }
         }
         screen.getMonitorWorkarea(monitor, rect);
         tracef("Monitor geometry: monitor=%d, x=%d, y=%d, width=%d, height=%d", monitor, rect.x, rect.y, rect.width, rect.height);
 
-        // Wayland works with screen factor natively whereas X11 does not
-        int scaleFactor = screen.getMonitorScaleFactor(monitor);
-        if (wayland && scaleFactor > 1) {
-            rect.width = rect.width / scaleFactor;
-            rect.height = rect.height / scaleFactor;
-            tracef("Scaled monitor geometry: monitor=%d, scaleFactor=%d, x=%d, y=%d, width=%d, height=%d", monitor, scaleFactor, rect.x, rect.y, rect.width, rect.height);
-        }
-
         double widthPercent = to!double(gsSettings.getInt(SETTINGS_QUAKE_WIDTH_PERCENT_KEY))/100.0;
         double heightPercent = to!double(gsSettings.getInt(SETTINGS_QUAKE_HEIGHT_PERCENT_KEY))/100.0;
-        if (wayland) {
-            widthPercent = 1;
-        }
 
         if (widthPercent == 1 && heightPercent == 1) {
             maximize();
@@ -1410,14 +1470,12 @@ private:
 
         // Calculate Height and offset for bottom positioning
         int height = to!int(rect.height * heightPercent);
-        if (!wayland && heightPercent < 1 && gsSettings.getString(SETTINGS_QUAKE_WINDOW_POSITION_KEY)==SETTINGS_QUAKE_WINDOW_POSITION_VALUES[1]) {
+        if (heightPercent < 1 && gsSettings.getString(SETTINGS_QUAKE_WINDOW_POSITION_KEY)==SETTINGS_QUAKE_WINDOW_POSITION_VALUES[1]) {
             rect.y = rect.height - height;
         }
         rect.height = height;
 
         //Width
-        // Window only gets positioned properly in Wayland when width is 100%,
-        // not sure if this kludge is really a good idea and will work consistently.
         if (widthPercent < 1) {
             int width = to!int(rect.width * widthPercent);
             tracef("Calculated width %d", width);
@@ -1706,8 +1764,10 @@ public:
         if (gsSettings.getBoolean(SETTINGS_ENABLE_TRANSPARENCY_KEY)) {
             updateVisual();
         }
-        if (tilix.getGlobalOverrides().quake && !isWayland(null)) {
+        _layerShell = tilix.getGlobalOverrides().quake && isLayerShellSupported();
+        if (tilix.getGlobalOverrides().quake && (_layerShell || !isWayland(null))) {
             _quake = true;
+            if (_layerShell) initLayerShell(this, "tilix-quake", LayerShellLayer.TOP);
             setDecorated(false);
             // Todo: Should this be NORTH instead?
             setGravity(GdkGravity.STATIC);
@@ -1720,7 +1780,7 @@ public:
             setRole("quake");
         } else {
             if (tilix.getGlobalOverrides.quake) {
-                string message = _("Quake mode is not supported under Wayland, running as normal window");
+                string message = _("Quake mode under Wayland requires gtk-layer-shell and a compositor that supports it, running as normal window");
                 error(message);
                 sendNotification("quake", _("Quake Mode Not Supported"), message);
             }
@@ -2053,6 +2113,24 @@ public:
 private:
     bool wasFullscreen = false;
 
+    // Layer surfaces have no fullscreen state of their own so it is tracked here
+    bool _layerFullscreen = false;
+
+    // Number of frames to wait for the compositor to report the monitor of the window
+    enum LAYER_SHELL_MONITOR_FRAMES = 5;
+
+    bool isFullscreen() {
+        if (_layerShell) return _layerFullscreen;
+        return getWindow() !is null && (getWindow().getState() & GdkWindowState.FULLSCREEN) == GdkWindowState.FULLSCREEN;
+    }
+
+    void restoreFullscreen() {
+        if (isQuake() && getWindow() !is null && wasFullscreen) {
+            wasFullscreen = false;
+            fullscreen();
+        }
+    }
+
 public:
 
     /**
@@ -2067,7 +2145,7 @@ public:
      */
     override void hide() {
         if (isQuake()) {
-            if (getWindow() !is null && ((getWindow().getState() & GdkWindowState.FULLSCREEN) == GdkWindowState.FULLSCREEN)) {
+            if (isFullscreen()) {
                 unfullscreen();
                 wasFullscreen = true;
             } else {
@@ -2082,11 +2160,32 @@ public:
      */
     override void present() {
         super.present();
-        if (isQuake()) {
-            if (getWindow() !is null && wasFullscreen) {
-                wasFullscreen = false;
-                fullscreen();
-            }
+        restoreFullscreen();
+    }
+
+    /**
+     * Used instead of present under Wayland, see activateWindow
+     */
+    override void presentWithTime(uint timestamp) {
+        super.presentWithTime(timestamp);
+        restoreFullscreen();
+    }
+
+    override void fullscreen() {
+        if (_layerShell) {
+            _layerFullscreen = true;
+            layoutLayerShell();
+        } else {
+            super.fullscreen();
+        }
+    }
+
+    override void unfullscreen() {
+        if (_layerShell) {
+            _layerFullscreen = false;
+            layoutLayerShell();
+        } else {
+            super.unfullscreen();
         }
     }
 }

@@ -78,6 +78,7 @@ import vte.Terminal;
 
 import gx.gtk.actions;
 import gx.gtk.dialog;
+import gx.gtk.layershell;
 import gx.gtk.resource;
 import gx.gtk.settings;
 import gx.gtk.util;
@@ -113,8 +114,6 @@ private:
     ProfileEditor pe;
     GlobalBookmarkEditor bmEditor;
 
-    bool _wayland;
-
     int nonProfileRowCount = 0;
 
 
@@ -144,9 +143,10 @@ private:
         pages.addTitled(ap, N_("Appearance"), _("Appearance"));
         addNonProfileRow(new GenericPreferenceRow(N_("Appearance"), _("Appearance")));
 
-        // Quake disabled in Wayland, see #1314
-        if (!isWayland(null)) {
-            QuakePreferences qp = new QuakePreferences(gsSettings, _wayland);
+        // Quake mode requires layer shell support in Wayland, see #1314
+        bool wayland = isWayland(null);
+        if (!wayland || isLayerShellSupported()) {
+            QuakePreferences qp = new QuakePreferences(gsSettings, wayland);
             pages.addTitled(qp, N_("Quake"), _("Quake"));
             addNonProfileRow(new GenericPreferenceRow(N_("Quake"), _("Quake")));
         }
@@ -414,10 +414,11 @@ public:
         setTitle(_("Preferences"));
         setTypeHint(WindowTypeHint.DIALOG);
         //setTransientFor(window);
+        // Regular windows would open hidden behind a layer surface
+        if (window !is null && isLayerShellWindow(window)) setTransientFor(window);
         setDestroyWithParent(true);
         setShowMenubar(false);
         gsSettings = new GSettings(SETTINGS_ID);
-        _wayland = isWayland(window);
         createUI();
         updateUI();
         this.addOnDestroy(delegate(Widget) {
@@ -1365,24 +1366,22 @@ private:
         grid.attach(sHeight, 1, row, 1, 1);
         row++;
 
-        if (!wayland) {
-            // Terminal Width
-            grid.attach(createLabel(_("Width percent")), 0, row, 1, 1);
-            Scale sWidth = new Scale(Orientation.HORIZONTAL, 10, 100, 10);
-            sWidth.setValuePos(GtkPositionType.RIGHT);
-            sWidth.setHexpand(true);
-            sWidth.setHalign(GtkAlign.FILL);
-            bh.bind(SETTINGS_QUAKE_WIDTH_PERCENT_KEY, sWidth.getAdjustment(), "value", GSettingsBindFlags.DEFAULT);
-            grid.attach(sWidth, 1, row, 1, 1);
-            row++;
+        // Terminal Width
+        grid.attach(createLabel(_("Width percent")), 0, row, 1, 1);
+        Scale sWidth = new Scale(Orientation.HORIZONTAL, 10, 100, 10);
+        sWidth.setValuePos(GtkPositionType.RIGHT);
+        sWidth.setHexpand(true);
+        sWidth.setHalign(GtkAlign.FILL);
+        bh.bind(SETTINGS_QUAKE_WIDTH_PERCENT_KEY, sWidth.getAdjustment(), "value", GSettingsBindFlags.DEFAULT);
+        grid.attach(sWidth, 1, row, 1, 1);
+        row++;
 
-            //Alignment
-            grid.attach(createLabel(_("Alignment")), 0, row, 1, 1);
-            ComboBox cbAlignment = createNameValueCombo([_("Left"), _("Center"), _("Right")], [SETTINGS_QUAKE_ALIGNMENT_LEFT_VALUE, SETTINGS_QUAKE_ALIGNMENT_CENTER_VALUE, SETTINGS_QUAKE_ALIGNMENT_RIGHT_VALUE]);
-            bh.bind(SETTINGS_QUAKE_ALIGNMENT_KEY, cbAlignment, "active-id", GSettingsBindFlags.DEFAULT);
-            grid.attach(cbAlignment, 1, row, 1, 1);
-            row++;
-        }
+        //Alignment
+        grid.attach(createLabel(_("Alignment")), 0, row, 1, 1);
+        ComboBox cbAlignment = createNameValueCombo([_("Left"), _("Center"), _("Right")], [SETTINGS_QUAKE_ALIGNMENT_LEFT_VALUE, SETTINGS_QUAKE_ALIGNMENT_CENTER_VALUE, SETTINGS_QUAKE_ALIGNMENT_RIGHT_VALUE]);
+        bh.bind(SETTINGS_QUAKE_ALIGNMENT_KEY, cbAlignment, "active-id", GSettingsBindFlags.DEFAULT);
+        grid.attach(cbAlignment, 1, row, 1, 1);
+        row++;
 
         grid.attach(createLabel(_("Tab position")), 0, row, 1, 1);
         ComboBox cbTabPosition = createNameValueCombo([_("Left"), _("Right"), _("Top"), _("Bottom")], SETTINGS_TAB_POSITION_VALUES);
@@ -1390,13 +1389,11 @@ private:
         grid.attach(cbTabPosition, 1, row, 1, 1);
         row++;
 
-        if (!wayland) {
-            grid.attach(createLabel(_("Window position")), 0, row, 1, 1);
-            ComboBox cbWinPosition = createNameValueCombo([_("Top"), _("Bottom")], SETTINGS_QUAKE_WINDOW_POSITION_VALUES);
-            bh.bind(SETTINGS_QUAKE_WINDOW_POSITION_KEY, cbWinPosition, "active-id", GSettingsBindFlags.DEFAULT);
-            grid.attach(cbWinPosition, 1, row, 1, 1);
-            row++;
-        }
+        grid.attach(createLabel(_("Window position")), 0, row, 1, 1);
+        ComboBox cbWinPosition = createNameValueCombo([_("Top"), _("Bottom")], SETTINGS_QUAKE_WINDOW_POSITION_VALUES);
+        bh.bind(SETTINGS_QUAKE_WINDOW_POSITION_KEY, cbWinPosition, "active-id", GSettingsBindFlags.DEFAULT);
+        grid.attach(cbWinPosition, 1, row, 1, 1);
+        row++;
 
         add(grid);
 
@@ -1407,10 +1404,12 @@ private:
 
         Box bContent = new Box(Orientation.VERTICAL, 6);
 
-        //Show on all workspaces
-        CheckButton cbAllWorkspaces = new CheckButton(_("Show terminal on all workspaces"));
-        bh.bind(SETTINGS_QUAKE_SHOW_ON_ALL_WORKSPACES_KEY, cbAllWorkspaces, "active", GSettingsBindFlags.DEFAULT);
-        bContent.add(cbAllWorkspaces);
+        //Show on all workspaces, under Wayland the window always is as well as being on top
+        if (!wayland) {
+            CheckButton cbAllWorkspaces = new CheckButton(_("Show terminal on all workspaces"));
+            bh.bind(SETTINGS_QUAKE_SHOW_ON_ALL_WORKSPACES_KEY, cbAllWorkspaces, "active", GSettingsBindFlags.DEFAULT);
+            bContent.add(cbAllWorkspaces);
+        }
 
         //Disable animations
         /*
@@ -1448,56 +1447,54 @@ private:
         bContent.add(cbKeepOnTop);
         */
 
-        // Wayland doesn't let you put a window on a specific monitor so don't show this
+        //Always on top
         if (!wayland) {
-
-            //Always on top
             CheckButton cbKeepOnTop = new CheckButton(_("Keep window always on top"));
             bh.bind(SETTINGS_QUAKE_KEEP_ON_TOP_KEY, cbKeepOnTop, "active", GSettingsBindFlags.DEFAULT);
             bContent.add(cbKeepOnTop);
-
-            //Active Monitor
-            CheckButton cbActiveMonitor = new CheckButton(_("Display terminal on active monitor"));
-            bh.bind(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY, cbActiveMonitor, "active", GSettingsBindFlags.DEFAULT);
-            bContent.add(cbActiveMonitor);
-
-            //Specific Monitor
-            Box bSpecific = new Box(Orientation.HORIZONTAL, 6);
-            bSpecific.setMarginLeft(36);
-            Label lblSpecific = new Label(_("Display on specific monitor"));
-            bh.bind(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY, lblSpecific, "sensitive", GSettingsBindFlags.INVERT_BOOLEAN);
-            bSpecific.add(lblSpecific);
-            string[] names = [_("Primary Monitor")];
-            int[] values = [-1];
-            for(int monitor; monitor < Screen.getDefault().getNMonitors(); monitor++) {
-                names ~= _("Monitor ") ~ to!string(monitor);
-                values ~= monitor;
-            }
-
-            ComboBox cbScreen = TComboBox!(int).createComboBox(names, values);
-            cbScreen.addOnChanged(delegate(ComboBox cb) {
-                TreeIter iter;
-                if (cb.getActiveIter(iter)) {
-                    ListStore ls = cast(ListStore)cb.getModel();
-                    bh.settings.setInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY, ls.getValueInt(iter, 1));
-                } else {
-                    bh.settings.setInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY,-1);
-                }
-            });
-            int index = 0;
-            foreach(TreeIter iter; TreeIterRange(cbScreen.getModel())) {
-                if (cbScreen.getModel().getValueInt(iter, 1) == bh.settings.getInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY)) {
-                    cbScreen.setActive(index);
-                    break;
-                }
-                index++;
-            }
-            //bh.bind(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY, cbScreen, "active-id", GSettingsBindFlags.DEFAULT);
-            bh.bind(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY, cbScreen, "sensitive", GSettingsBindFlags.INVERT_BOOLEAN);
-            bSpecific.add(cbScreen);
-
-            bContent.add(bSpecific);
         }
+
+        //Active Monitor
+        CheckButton cbActiveMonitor = new CheckButton(_("Display terminal on active monitor"));
+        bh.bind(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY, cbActiveMonitor, "active", GSettingsBindFlags.DEFAULT);
+        bContent.add(cbActiveMonitor);
+
+        //Specific Monitor
+        Box bSpecific = new Box(Orientation.HORIZONTAL, 6);
+        bSpecific.setMarginLeft(36);
+        Label lblSpecific = new Label(_("Display on specific monitor"));
+        bh.bind(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY, lblSpecific, "sensitive", GSettingsBindFlags.INVERT_BOOLEAN);
+        bSpecific.add(lblSpecific);
+        string[] names = [_("Primary Monitor")];
+        int[] values = [-1];
+        for(int monitor; monitor < Screen.getDefault().getNMonitors(); monitor++) {
+            names ~= _("Monitor ") ~ to!string(monitor);
+            values ~= monitor;
+        }
+
+        ComboBox cbScreen = TComboBox!(int).createComboBox(names, values);
+        cbScreen.addOnChanged(delegate(ComboBox cb) {
+            TreeIter iter;
+            if (cb.getActiveIter(iter)) {
+                ListStore ls = cast(ListStore)cb.getModel();
+                bh.settings.setInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY, ls.getValueInt(iter, 1));
+            } else {
+                bh.settings.setInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY,-1);
+            }
+        });
+        int index = 0;
+        foreach(TreeIter iter; TreeIterRange(cbScreen.getModel())) {
+            if (cbScreen.getModel().getValueInt(iter, 1) == bh.settings.getInt(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY)) {
+                cbScreen.setActive(index);
+                break;
+            }
+            index++;
+        }
+        //bh.bind(SETTINGS_QUAKE_SPECIFIC_MONITOR_KEY, cbScreen, "active-id", GSettingsBindFlags.DEFAULT);
+        bh.bind(SETTINGS_QUAKE_ACTIVE_MONITOR_KEY, cbScreen, "sensitive", GSettingsBindFlags.INVERT_BOOLEAN);
+        bSpecific.add(cbScreen);
+
+        bContent.add(bSpecific);
 
         add(bContent);
     }

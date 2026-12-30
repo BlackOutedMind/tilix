@@ -110,6 +110,11 @@ Tilix depends on the following libraries as defined in dub.json:
 * [gtkd](http://gtkd.org/) >= 3.11.0
 * gdk-pixbuf-pixdata (Used when building resource file)
 
+Optionally, [gtk-layer-shell](https://github.com/wmww/gtk-layer-shell) >= 0.6 is loaded at runtime to support Quake mode under Wayland. This also requires
+a compositor that implements the layer shell protocol, such as KWin, Sway or Hyprland. GNOME Shell does not, there Quake mode is only available when running
+Tilix through XWayland with `GDK_BACKEND=x11`. Under Sway the Quake window keeps the keyboard focus until it is hidden, as a result the option to hide it when
+focus is lost has no effect there.
+
 ### Install Tilix
 
 Tilix is available as [packages](https://gnunn1.github.io/tilix-web/#packages) for a variety of distributions.

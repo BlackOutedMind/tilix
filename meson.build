@@ -34,6 +34,7 @@ tilix_sources = [
     'source/gx/gtk/clipboard.d',
     'source/gx/gtk/color.d',
     'source/gx/gtk/dialog.d',
+    'source/gx/gtk/layershell.d',
     'source/gx/gtk/resource.d',
     'source/gx/gtk/settings.d',
     'source/gx/gtk/threads.d',

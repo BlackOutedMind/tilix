@@ -12,6 +12,7 @@ import std.string;
 
 import gdk.Atom;
 import gdk.Gdk;
+import gdk.Display;
 import gdk.RGBA;
 import gdk.X11;
 
@@ -110,11 +111,17 @@ void activateWindow(Window window) {
 }
 
 /**
- * Returns true if running under Wayland, right now
- * it just uses a simple environment variable check to detect it.
+ * Returns true if running under Wayland. When there is no realized window to
+ * check, this looks at the display GTK is connected to or, if GTK isn't
+ * initialized yet, at the environment.
  */
 bool isWayland(Window window) {
     if (window is null || window.getWindow() is null) {
+        Display display = Display.getDefault();
+        if (display !is null) {
+            import gobject.c.functions: g_type_name_from_instance;
+            return Str.toString(g_type_name_from_instance(cast(GTypeInstance*) display.getDisplayStruct())) == "GdkWaylandDisplay";
+        }
         return (environment.get("XDG_SESSION_TYPE","x11") == "wayland" && environment.get("GDK_BACKEND")!="x11");
     }
 
