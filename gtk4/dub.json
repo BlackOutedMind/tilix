@@ -1,0 +1,27 @@
+{
+    "name": "tilix-gtk4",
+    "description": "GTK 4 port of the Tilix terminal emulator",
+    "license": "MPL-2.0",
+    "targetType": "executable",
+    "mainSourceFile": "source/app.d",
+    "sourceFiles": ["../source/gx/tilix/terminal/util.d"],
+    "dependencies": {
+        "gid:gtk4": {
+            "repository": "git+https://github.com/Kymorphia/gid.git",
+            "version": "4e243086c0fe278b748e02e2e2cd5670a55718af"
+        },
+        "gid:vte3": {
+            "repository": "git+https://github.com/Kymorphia/gid.git",
+            "version": "4e243086c0fe278b748e02e2e2cd5670a55718af"
+        }
+    },
+    "configurations": [
+        {
+            "name": "default",
+            "versions": ["StdLoggerDisableTrace"]
+        },
+        {
+            "name": "trace"
+        }
+    ]
+}

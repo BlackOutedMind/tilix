@@ -1,0 +1,114 @@
+/*
+ * This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not
+ * distributed with this file, You can obtain one at http://mozilla.org/MPL/2.0/.
+ */
+
+module gx.tilix.application;
+
+import std.path : absolutePath, buildNormalizedPath;
+
+import gid.gio.application_command_line : ApplicationCommandLine;
+import gid.gio.settings : Settings;
+import gid.gio.types : ApplicationFlags;
+import gid.glib.types : OptionArg, OptionFlags;
+import gid.glib.variant_dict : VariantDict;
+import gid.gtk.application : Application;
+import gid.gtk.settings : GtkSettings = Settings;
+
+import gx.tilix.appwindow;
+import gx.tilix.preferences;
+
+// Differs from the GTK 3 version so that both can run at the same time
+enum APPLICATION_ID = "com.gexperts.Tilix.Gtk4";
+
+private enum CMD_WORKING_DIRECTORY = "working-directory";
+private enum CMD_COMMAND = "command";
+
+private struct Shortcut {
+    string action;
+    string key;
+}
+
+// Actions and the settings key that holds their shortcut
+private immutable Shortcut[] shortcuts = [
+    Shortcut("win.new-window", "app-new-window"),
+    Shortcut("win.fullscreen", "win-fullscreen"),
+    Shortcut("win.copy", "terminal-copy"),
+    Shortcut("win.copy-as-html", "terminal-copy-as-html"),
+    Shortcut("win.paste", "terminal-paste"),
+    Shortcut("win.paste-primary", "terminal-paste-primary"),
+    Shortcut("win.select-all", "terminal-select-all"),
+    Shortcut("win.reset", "terminal-reset"),
+    Shortcut("win.reset-and-clear", "terminal-reset-and-clear"),
+    Shortcut("win.zoom-in", "terminal-zoom-in"),
+    Shortcut("win.zoom-out", "terminal-zoom-out"),
+    Shortcut("win.zoom-normal", "terminal-zoom-normal"),
+];
+
+class Tilix : Application {
+
+private:
+    Settings gsSettings;
+    Settings gsShortcuts;
+    Settings gsDesktop;
+
+    void onStartup() {
+        gsSettings = new Settings(SETTINGS_ID);
+        gsSettings.connectChanged("theme-variant", delegate(string key) { updateThemeVariant(); });
+        gsDesktop = getDesktopSettings("color-scheme");
+        if (gsDesktop !is null) {
+            gsDesktop.connectChanged("color-scheme", delegate(string key) { updateThemeVariant(); });
+        }
+        updateThemeVariant();
+
+        gsShortcuts = new Settings(SETTINGS_KEY_BINDINGS_ID);
+        gsShortcuts.connectChanged(null, delegate(string key) {
+            foreach (shortcut; shortcuts) {
+                if (shortcut.key == key) updateShortcut(shortcut);
+            }
+        });
+        foreach (shortcut; shortcuts) updateShortcut(shortcut);
+    }
+
+    void updateShortcut(Shortcut shortcut) {
+        string accelerator = gsShortcuts.getString(shortcut.key);
+        bool disabled = accelerator.length == 0 || accelerator == "disabled";
+        setAccelsForAction(shortcut.action, disabled ? [] : [accelerator]);
+    }
+
+    void updateThemeVariant() {
+        int variant = gsSettings.getEnum("theme-variant");
+        bool dark = variant == ThemeVariant.DARK;
+        if (variant == ThemeVariant.SYSTEM) {
+            dark = gsDesktop !is null && gsDesktop.getString("color-scheme") == "prefer-dark";
+        }
+        GtkSettings.getDefault().gtkApplicationPreferDarkTheme = dark;
+    }
+
+    int onCommandLine(ApplicationCommandLine commandLine) {
+        VariantDict options = commandLine.getOptionsDict();
+        string cwd = commandLine.getCwd();
+        if (options.contains(CMD_WORKING_DIRECTORY)) {
+            // Relative to where the command was run, which can be another process
+            cwd = buildNormalizedPath(absolutePath(options.lookupValue(CMD_WORKING_DIRECTORY).getString(), cwd));
+        }
+        string command = options.contains(CMD_COMMAND) ? options.lookupValue(CMD_COMMAND).getString() : null;
+        new AppWindow(this, cwd, command).present();
+        // When run from another process that one waits for this. By default it happens when the object
+        // is freed, but that is up to the garbage collector here.
+        commandLine.done();
+        return 0;
+    }
+
+public:
+
+    this() {
+        super(APPLICATION_ID, ApplicationFlags.HandlesCommandLine);
+        addMainOption(CMD_WORKING_DIRECTORY, 'w', OptionFlags.None, OptionArg.String,
+            "Set the working directory of the terminal", "DIRECTORY");
+        addMainOption(CMD_COMMAND, 'e', OptionFlags.None, OptionArg.String,
+            "Run the command in the terminal instead of the shell", "COMMAND");
+        connectStartup(&onStartup);
+        connectCommandLine(&onCommandLine);
+    }
+}
