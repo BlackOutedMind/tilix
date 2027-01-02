@@ -11,6 +11,7 @@ import std.conv : to;
 import std.json;
 import std.uuid : randomUUID;
 
+import gid.gdk.paintable : Paintable;
 import gid.graphene.rect : Rect;
 import gid.gtk.box : Box;
 import gid.gtk.types : Orientation;
@@ -19,6 +20,7 @@ import gid.gtk.window : Window;
 
 import gx.tilix.terminal.terminal;
 import gx.tilix.terminalpaned;
+import gx.tilix.util;
 
 enum Direction { UP, DOWN, LEFT, RIGHT }
 
@@ -32,6 +34,9 @@ class Session : Box {
 private:
     // Pixels that a shortcut moves a splitter by
     enum RESIZE_INCREMENT = 10;
+    enum PREVIEW_WIDTH = 320;
+
+    WidgetCamera camera;
 
     string _name;
     string uuid;
@@ -347,6 +352,7 @@ private:
         super(Orientation.Vertical, 0);
         _name = name;
         uuid = randomUUID().toString();
+        camera = new WidgetCamera(this);
         this.wideHandle = wideHandle;
     }
 
@@ -360,6 +366,9 @@ public:
 
     /// Called when a terminal should move to a new window
     void delegate(Terminal terminal) onDetachTerminal;
+
+    /// Picture of the session from when it was last visible, null if there is none yet
+    Paintable preview;
 
     /// File that the session was loaded from or saved to
     string filename;
@@ -424,11 +433,18 @@ public:
         onChanged = null;
         onClose = null;
         onDetachTerminal = null;
+        preview = null;
         foreach (terminal; terminals) terminal.shutdown();
         terminals = null;
         mruTerminals = null;
         currentTerminal = null;
         maximizedTerminal = null;
+    }
+
+    void updatePreview() {
+        // Large enough for the sidebar on screens with a high resolution
+        Paintable picture = camera.takePicture(PREVIEW_WIDTH);
+        if (picture !is null) preview = picture;
     }
 
     void splitTerminal(Orientation orientation) {

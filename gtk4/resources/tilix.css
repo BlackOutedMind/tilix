@@ -28,3 +28,30 @@
     border-bottom: 1px solid @borders;
     box-shadow: none;
 }
+
+.tilix-session-sidebar {
+    background-color: @theme_bg_color;
+    border: solid @borders;
+    border-width: 0 1px;
+}
+
+.tilix-session-sidebar row {
+    padding: 6px;
+}
+
+.tilix-session-name,
+.tilix-session-index {
+    color: @theme_bg_color;
+    background-color: @theme_fg_color;
+    border-radius: 12px;
+    padding: 1px 8px;
+    margin: 6px;
+    font-size: smaller;
+}
+
+.tilix-sidebar-close-button {
+    min-width: 20px;
+    min-height: 20px;
+    padding: 0;
+    margin: 6px;
+}

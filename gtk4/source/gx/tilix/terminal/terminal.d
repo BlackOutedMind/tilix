@@ -24,11 +24,8 @@ import std.uuid : randomUUID;
 
 import gid.cairo.context : Context;
 import gid.core.basictypes : gulong;
-import gid.gdk.content_provider : ContentProvider;
-import gid.gdk.drag : Drag;
-import gid.gdk.paintable : Paintable;
 import gid.gdk.rgba : RGBA;
-import gid.gdk.types : BUTTON_MIDDLE, BUTTON_PRIMARY, DragAction, DragCancelReason;
+import gid.gdk.types : BUTTON_MIDDLE, BUTTON_PRIMARY, DragAction;
 import gid.gio.file : File;
 import gid.gio.menu : Menu;
 import gid.gio.menu_item : MenuItem;
@@ -36,8 +33,8 @@ import gid.gio.settings : Settings;
 import gid.gio.simple_action : SimpleAction;
 import gid.gio.simple_action_group : SimpleActionGroup;
 import gid.glib.error : ErrorWrap;
-import gid.glib.global : idleAdd, markupEscapeText, shellParseArgv;
-import gid.glib.types : Pid, PRIORITY_DEFAULT_IDLE, SOURCE_REMOVE, SpawnFlags;
+import gid.glib.global : markupEscapeText, shellParseArgv;
+import gid.glib.types : Pid, SpawnFlags;
 import gid.glib.variant : Variant;
 import gid.glib.variant_type : VariantType;
 import gid.gobject.global : signalHandlerDisconnect;
@@ -45,7 +42,6 @@ import gid.gobject.object : DigSubclass, ObjectWrap;
 import gid.gobject.value : Value;
 import gid.gtk.adjustment : Adjustment;
 import gid.gtk.box : Box;
-import gid.gtk.drag_source : DragSource;
 import gid.gtk.drawing_area : DrawingArea;
 import gid.gtk.drop_target : DropTarget;
 import gid.gtk.event_controller_focus : EventControllerFocus;
@@ -53,9 +49,7 @@ import gid.gtk.gesture_click : GestureClick;
 import gid.gtk.overlay : Overlay;
 import gid.gtk.scrolled_window : ScrolledWindow;
 import gid.gtk.settings : GtkSettings = Settings;
-import gid.gtk.snapshot : Snapshot;
-import gid.gtk.types : Orientation, PolicyType, PropagationPhase;
-import gid.gtk.widget_paintable : WidgetPaintable;
+import gid.gtk.types : Orientation, PolicyType;
 import gid.gtk.window : Window;
 import gid.pango.font_description : FontDescription;
 import gid.vte.terminal : VTE = Terminal;
@@ -65,20 +59,13 @@ import gx.tilix.dialogs;
 import gx.tilix.preferences;
 import gx.tilix.terminal.titlebar;
 import gx.tilix.terminal.util : getUserShell;
+import gx.tilix.util;
 
 private enum PALETTE_SIZE = 16;
 
 private enum ZOOM_FACTOR = 1.2;
 private enum ZOOM_MIN = 0.25;
 private enum ZOOM_MAX = 4.0;
-
-/// For changes that are not possible from within a signal
-private void runWhenIdle(void delegate() callback) {
-    idleAdd(PRIORITY_DEFAULT_IDLE, delegate() {
-        callback();
-        return SOURCE_REMOVE;
-    });
-}
 
 /// Side of a terminal that another one is placed at
 enum Side { LEFT, RIGHT, TOP, BOTTOM }
@@ -322,41 +309,14 @@ private:
         });
         titleBar.addController(click);
 
-        DragSource source = new DragSource();
-        source.setActions(DragAction.Move);
-        // The title is a button, which would keep the event for itself
-        source.setPropagationPhase(PropagationPhase.Capture);
-        source.connectPrepare(delegate ContentProvider(double x, double y) {
-            // The constructor for objects uses GObject as the type
-            Value value = new Value();
-            value.init_(Terminal._getGType());
-            value.setObject(this);
-            return ContentProvider.newForValue(value);
-        });
-        // Not taking the drag as a parameter avoids a reference to it, see below
-        source.connectDragBegin(delegate() {
-            Paintable icon = createDragIcon();
-            if (icon !is null) source.setIcon(icon, 0, 0);
-        });
-        source.connectDragCancel(delegate bool(Drag drag, DragCancelReason reason) {
-            tracef("Drag ended without a target: %s", reason);
-            // Wayland doesn't tell why a drag was cancelled, GTK reports it as an error
-            bool detach = reason != DragCancelReason.UserCancelled;
-            runWhenIdle({
-                // The picture stays on the screen for as long as the drag exists, so don't leave that to
-                // the garbage collector
-                destroy(drag);
-                // The widget can't be moved while it handles the signal
-                if (detach && !closed && onDetach !is null) onDetach();
-            });
-            return detach;
-        });
-        source.connectDragEnd(delegate() {
+        WidgetCamera camera = new WidgetCamera(this);
+        titleBar.addController(createDragSource(this, () => camera.takePicture(min(DRAG_ICON_WIDTH, getWidth())), {
             void delegate() move = moveAfterDrag;
             moveAfterDrag = null;
-            if (move !is null) runWhenIdle(move);
-        });
-        titleBar.addController(source);
+            if (move !is null) move();
+        }, {
+            if (!closed && onDetach !is null) onDetach();
+        }));
     }
 
     void updateProfileMenu() {
@@ -367,16 +327,6 @@ private:
             item.setActionAndTargetValue("terminal.profile", new Variant(profile));
             profileMenu.appendItem(item);
         }
-    }
-
-    /// Picture of the terminal as it is now, null if there is nothing to show
-    Paintable createDragIcon() {
-        int width = getWidth(), height = getHeight();
-        if (width <= 0 || height <= 0) return null;
-        double scale = min(1.0, DRAG_ICON_WIDTH / cast(double) width);
-        Snapshot snapshot = new Snapshot();
-        new WidgetPaintable(this).getCurrentImage().snapshot(snapshot, width * scale, height * scale);
-        return snapshot.toPaintable();
     }
 
     void createDropTarget() {

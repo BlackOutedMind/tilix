@@ -57,7 +57,7 @@ private immutable Shortcut[] shortcuts = [
     "session-switch-to-terminal-left", "session-switch-to-terminal-right",
     "session-resize-terminal-up", "session-resize-terminal-down",
     "session-resize-terminal-left", "session-resize-terminal-right",
-    "win-switch-to-next-session", "win-switch-to-previous-session",
+    "win-view-sidebar", "win-switch-to-next-session", "win-switch-to-previous-session",
     "win-reorder-next-session", "win-reorder-previous-session"])
     ~ numberedShortcuts("session-switch-to-terminal-") ~ numberedShortcuts("win-switch-to-session-");
 

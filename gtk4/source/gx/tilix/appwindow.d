@@ -6,7 +6,7 @@
 module gx.tilix.appwindow;
 
 import std.array : join, replace;
-import std.conv : to;
+import std.conv : text, to;
 import std.experimental.logger;
 import std.file : readText, write;
 import std.json;
@@ -20,8 +20,6 @@ import gid.gio.menu : Menu;
 import gid.gio.settings : Settings;
 import gid.gio.simple_action : SimpleAction;
 import gid.glib.error : ErrorWrap;
-import gid.glib.global : idleAdd;
-import gid.glib.types : PRIORITY_DEFAULT_IDLE, SOURCE_REMOVE;
 import gid.glib.variant : Variant;
 import gid.gobject.global : signalHandlerDisconnect;
 import gid.gobject.object : ObjectWrap;
@@ -29,25 +27,31 @@ import gid.gtk.application : Application;
 import gid.gtk.application_window : ApplicationWindow;
 import gid.gtk.box : Box;
 import gid.gtk.button : Button;
+import gid.gtk.event_controller_scroll : EventControllerScroll;
 import gid.gtk.file_dialog : FileDialog;
 import gid.gtk.file_filter : FileFilter;
 import gid.gtk.header_bar : HeaderBar;
+import gid.gtk.image : Image;
 import gid.gtk.label : Label;
 import gid.gtk.menu_button : MenuButton;
 import gid.gtk.notebook : Notebook;
-import gid.gtk.types : Orientation, PositionType;
+import gid.gtk.overlay : Overlay;
+import gid.gtk.toggle_button : ToggleButton;
+import gid.gtk.types : EventControllerScrollFlags, Orientation, PositionType;
 import gid.gtk.widget : Widget;
 import gid.pango.types : EllipsizeMode;
 
 import gx.tilix.dialogs;
 import gx.tilix.preferences;
 import gx.tilix.session;
+import gx.tilix.sidebar;
 import gx.tilix.terminal.terminal;
+import gx.tilix.util;
 
 private enum APPLICATION_NAME = "Tilix";
 
 /**
- * Application window with sessions, which are shown as tabs if there are several.
+ * Application window with sessions. The user switches between them with tabs or a sidebar.
  */
 class AppWindow : ApplicationWindow {
 
@@ -56,6 +60,12 @@ private:
     Settings gsSettings;
     gulong settingsHandler;
     SimpleAction synchronizeInputAction;
+
+    // Without these if tabs are used
+    SideBar sidebar;
+    SideBarBackdrop sidebarBackdrop;
+    SimpleAction sidebarAction;
+    Label sessionPosition;
 
     // Set once the user has confirmed to close the window
     bool closeConfirmed;
@@ -135,6 +145,11 @@ private:
         });
         addAction(synchronizeInputAction);
 
+        if (!gsSettings.getBoolean("use-tabs")) {
+            sidebarAction = SimpleAction.newStateful("win-view-sidebar", null, new Variant(false));
+            sidebarAction.connectActivate(delegate(Variant parameter) { showSidebar(!isSidebarShown); });
+            addAction(sidebarAction);
+        }
         addWindowAction("win-switch-to-next-session", { switchSession(1); });
         addWindowAction("win-switch-to-previous-session", { switchSession(-1); });
         addSessionAction("win-reorder-next-session", (session) { moveSession(session, 1); });
@@ -192,15 +207,18 @@ private:
         session.onChanged = delegate() {
             string name = session.displayName;
             if (label.getText() != name) label.setText(name);
+            if (isSidebarShown) sidebar.updateName(session);
             if (session is currentSession) updateTitle();
         };
         session.onClose = delegate() { closeSession(session); };
         session.onDetachTerminal = delegate(Terminal terminal) { detachTerminal(session, terminal); };
 
+        // Show the new session instead
+        showSidebar(false);
         int page = notebook.appendPage(session, tab);
         notebook.setTabReorderable(session, true);
         session.onChanged();
-        notebook.setShowTabs(notebook.getNPages() > 1);
+        onSessionsChanged();
         notebook.setCurrentPage(page);
         session.focusRestore();
     }
@@ -211,6 +229,15 @@ private:
         string name = session.sessionName;
         session.takeTerminal(terminal);
         new AppWindow(getApplication(), new Session(name, gsSettings.getBoolean("enable-wide-handle"), terminal)).present();
+    }
+
+    void detachSession(Session session) {
+        // It already has its own window
+        if (notebook.getNPages() == 1) return;
+        showSidebar(false);
+        notebook.removePage(notebook.pageNum(session));
+        onSessionsChanged();
+        new AppWindow(getApplication(), session).present();
     }
 
     Button createHeaderButton(string icon, string tooltip, string action) {
@@ -241,19 +268,103 @@ private:
         menuButton.setMenuModel(menu);
         menuButton.getPopover().connectClosed(delegate() {
             // After the menu gave the focus back to the button
-            idleAdd(PRIORITY_DEFAULT_IDLE, delegate() {
+            runWhenIdle({
                 Session session = currentSession;
-                if (session !is null) session.focusRestore();
-                return SOURCE_REMOVE;
+                if (session !is null && !isSidebarShown) session.focusRestore();
             });
         });
 
         HeaderBar header = new HeaderBar();
-        header.packStart(createHeaderButton("tab-new-symbolic", "New Session", "win.new-session"));
+        if (sidebar is null) {
+            header.packStart(createHeaderButton("tab-new-symbolic", "New Session", "win.new-session"));
+        } else {
+            Box sessionButtons = new Box(Orientation.Horizontal, 0);
+            sessionButtons.addCssClass("linked");
+            sessionButtons.append(createSidebarButton());
+            sessionButtons.append(createHeaderButton("list-add-symbolic", "New Session", "win.new-session"));
+            header.packStart(sessionButtons);
+        }
         header.packStart(createHeaderButton("tilix-add-horizontal-symbolic", "Split Right", "win.session-add-right"));
         header.packStart(createHeaderButton("tilix-add-vertical-symbolic", "Split Down", "win.session-add-down"));
         header.packEnd(menuButton);
         return header;
+    }
+
+    /// Shows the position of the session and opens the sidebar
+    Widget createSidebarButton() {
+        sessionPosition = new Label();
+        Box content = new Box(Orientation.Horizontal, 6);
+        content.append(sessionPosition);
+        content.append(Image.newFromIconName("pan-down-symbolic"));
+        ToggleButton button = new ToggleButton();
+        button.setChild(content);
+        button.setFocusOnClick(false);
+        button.setTooltipText("View Sessions");
+        button.setActionName("win.win-view-sidebar");
+
+        EventControllerScroll scroll = new EventControllerScroll(
+            EventControllerScrollFlags.Vertical | EventControllerScrollFlags.Discrete);
+        scroll.connectScroll(delegate bool(double dx, double dy) {
+            if (dy != 0) switchSession(dy > 0 ? 1 : -1);
+            return true;
+        });
+        button.addController(scroll);
+        return button;
+    }
+
+    /// Puts the sidebar on top of the sessions and returns the widget that contains both
+    Widget createSidebar() {
+        sidebar = new SideBar();
+        sidebar.setOnRight(gsSettings.getBoolean("sidebar-on-right"));
+        sidebar.onDismiss = delegate() { showSidebar(false); };
+        sidebar.onSelected = delegate(Session session) {
+            showSidebar(false);
+            notebook.setCurrentPage(notebook.pageNum(session));
+        };
+        sidebar.onClose = &confirmCloseSession;
+        sidebar.onReorder = delegate(Session source, Session target) {
+            notebook.reorderChild(source, notebook.pageNum(target));
+        };
+        sidebar.onDetach = &detachSession;
+        sidebarBackdrop = new SideBarBackdrop({ showSidebar(false); });
+
+        Overlay overlay = new Overlay();
+        overlay.setChild(notebook);
+        overlay.addOverlay(sidebarBackdrop);
+        overlay.addOverlay(sidebar);
+        return overlay;
+    }
+
+    @property bool isSidebarShown() {
+        return sidebar !is null && sidebar.getRevealChild();
+    }
+
+    void showSidebar(bool show) {
+        if (sidebar is null || show == isSidebarShown) return;
+        sidebarAction.setState(new Variant(show));
+        sidebarBackdrop.setVisible(show);
+        if (show) {
+            currentSession.updatePreview();
+            sidebar.setRevealChild(true);
+            updateSidebar();
+        } else {
+            sidebar.setRevealChild(false);
+            if (currentSession !is null) currentSession.focusRestore();
+        }
+    }
+
+    void updateSidebar() {
+        Session[] sessions;
+        foreach (i; 0 .. notebook.getNPages()) sessions ~= getSession(i);
+        sidebar.update(sessions, currentSession, notebook.getWidth(), notebook.getHeight());
+        sidebar.focusSelected();
+    }
+
+    /// For when sessions were added, removed or moved
+    void onSessionsChanged() {
+        if (sidebar is null) notebook.setShowTabs(notebook.getNPages() > 1);
+        else if (isSidebarShown && notebook.getNPages() > 0) updateSidebar();
+        updateTitle();
     }
 
     /// Places the header bar and the sessions as chosen in the preferences
@@ -263,13 +374,23 @@ private:
         notebook.setScrollable(true);
         // Keyboard input belongs in the terminals
         notebook.setFocusable(false);
+        // Hidden sessions can't be drawn, so this has to happen before the switch
+        notebook.connectSwitchPage(delegate(Widget page, uint index) {
+            if (sidebar !is null && currentSession !is null) currentSession.updatePreview();
+        });
         notebook.connectSwitchPage(delegate(Widget page, uint index) { onSessionSwitched(); }, Yes.After);
-        notebook.connectPageReordered(delegate(Widget page, uint index) { updateTitle(); });
+        notebook.connectPageReordered(delegate(Widget page, uint index) { onSessionsChanged(); });
+
+        Widget content = notebook;
+        // Tabs are shown once there are several
+        notebook.setShowTabs(false);
+        if (!gsSettings.getBoolean("use-tabs")) content = createSidebar();
+        content.setVexpand(true);
 
         final switch (cast(WindowStyle) gsSettings.getEnum("window-style")) {
             case WindowStyle.NORMAL:
                 setTitlebar(createHeaderBar());
-                setChild(notebook);
+                setChild(content);
                 break;
             case WindowStyle.DISABLE_CSD:
                 HeaderBar header = createHeaderBar();
@@ -277,18 +398,17 @@ private:
                 header.setShowTitleButtons(false);
                 // The decoration already shows the title
                 header.setTitleWidget(new Label());
-                notebook.setVexpand(true);
                 Box box = new Box(Orientation.Vertical, 0);
                 box.append(header);
-                box.append(notebook);
+                box.append(content);
                 setChild(box);
                 break;
             case WindowStyle.DISABLE_CSD_HIDE_TOOLBAR:
-                setChild(notebook);
+                setChild(content);
                 break;
             case WindowStyle.BORDERLESS:
                 setDecorated(false);
-                setChild(notebook);
+                setChild(content);
                 break;
         }
     }
@@ -302,10 +422,9 @@ private:
         }
         session.shutdown();
         notebook.removePage(notebook.pageNum(session));
-        notebook.setShowTabs(notebook.getNPages() > 1);
-        if (!last) {
-            updateTitle();
-        } else if (gsSettings.getBoolean("close-with-last-session")) {
+        onSessionsChanged();
+        if (!last) return;
+        if (gsSettings.getBoolean("close-with-last-session")) {
             close();
         } else {
             addSession(createSession(profileUUID, workingDir));
@@ -355,6 +474,7 @@ private:
             }
         }
         signalHandlerDisconnect(gsSettings, settingsHandler);
+        if (sidebar !is null) sidebar.clear();
         foreach (i; 0 .. notebook.getNPages()) getSession(i).shutdown();
         return false;
     }
@@ -444,13 +564,17 @@ private:
         Session session = currentSession;
         if (session is null || session.activeTerminal is null) return;
         synchronizeInputAction.setState(new Variant(session.synchronizeInput));
-        session.focusRestore();
+        if (isSidebarShown) updateSidebar();
+        else session.focusRestore();
         updateTitle();
     }
 
     void updateTitle() {
         Session session = currentSession;
         if (session is null || session.activeTerminal is null) return;
+        if (sessionPosition !is null) {
+            sessionPosition.setText(text(notebook.getCurrentPage() + 1, " / ", notebook.getNPages()));
+        }
         string title = gsSettings.getString("app-title")
             .replace("${appName}", APPLICATION_NAME)
             .replace("${sessionNumber}", (notebook.getCurrentPage() + 1).to!string)
@@ -468,6 +592,9 @@ private:
             case "tab-position":
                 // The values in the schema match those of GTK
                 notebook.setTabPos(cast(PositionType) gsSettings.getEnum(key));
+                break;
+            case "sidebar-on-right":
+                if (sidebar !is null) sidebar.setOnRight(gsSettings.getBoolean(key));
                 break;
             case "enable-wide-handle":
                 foreach (i; 0 .. notebook.getNPages()) getSession(i).setWideHandle(gsSettings.getBoolean(key));

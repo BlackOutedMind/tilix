@@ -23,12 +23,11 @@ including profiles and shortcuts, but both can run at the same time.
 - [x] Copy, paste, zoom, reset and fullscreen with the configured shortcuts
 - [x] Options `--working-directory`, `--command` and `--session`
 - [x] Splitting, resizing and maximizing terminals, double click on a splitter to give them the same size
-- [x] Sessions as tabs, which are always used for now even if the settings say to use the sidebar
+- [x] Sessions in the sidebar or as tabs, without the count of notifications
 - [x] Saving and opening sessions, in the same format as the GTK 3 version
 - [x] Synchronized input
 - [x] Header bar and terminal title bars, including switching profiles and the window styles
-- [x] Moving terminals by dragging their title bar, to other sessions and windows or out of the window
-- [ ] Sidebar
+- [x] Moving terminals by dragging their title bar, to other windows, out of the window or to other sessions if tabs are used
 - [ ] Find, editing the window title, selecting the encoding
 - [ ] Transparency, background image, badges
 - [ ] Custom links, triggers, notifications, password manager, bookmarks
