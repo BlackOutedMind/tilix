@@ -118,6 +118,9 @@ private:
 
         addTerminalAction("terminal-read-only", (terminal) { terminal.toggleReadOnly(); });
         addTerminalAction("terminal-sync-input-override", (terminal) { terminal.toggleSynchronizeInput(); });
+        addTerminalAction("terminal-profile-preference", (terminal) {
+            activateAction("app.edit-profile", new Variant(terminal.profileUUID));
+        });
         addWindowAction("terminal-title-style", {
             gsSettings.setEnum("terminal-title-style", (gsSettings.getEnum("terminal-title-style") + 1) % (TitleStyle.max + 1));
         });
@@ -268,6 +271,9 @@ private:
         sessionMenu.append("Synchronize Input", "win.session-synchronize-input");
         sessionMenu.append("Close Session", "win.session-close");
         menu.appendSection(null, sessionMenu);
+        Menu applicationMenu = new Menu();
+        applicationMenu.append("Preferences", "app.preferences");
+        menu.appendSection(null, applicationMenu);
         MenuButton menuButton = new MenuButton();
         menuButton.setIconName("open-menu-symbolic");
         menuButton.setTooltipText("Menu");

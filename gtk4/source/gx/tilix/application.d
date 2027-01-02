@@ -10,9 +10,12 @@ import std.path : absolutePath, buildNormalizedPath;
 import gid.gdk.display : Display;
 import gid.gio.application_command_line : ApplicationCommandLine;
 import gid.gio.settings : Settings;
+import gid.gio.simple_action : SimpleAction;
 import gid.gio.types : ApplicationFlags;
 import gid.glib.types : OptionArg, OptionFlags;
+import gid.glib.variant : Variant;
 import gid.glib.variant_dict : VariantDict;
+import gid.glib.variant_type : VariantType;
 import gid.gtk.application : Application;
 import gid.gtk.css_provider : CssProvider;
 import gid.gtk.settings : GtkSettings = Settings;
@@ -20,7 +23,9 @@ import gid.gtk.style_context : StyleContext;
 import gid.gtk.types : STYLE_PROVIDER_PRIORITY_APPLICATION;
 
 import gx.tilix.appwindow;
+import gx.tilix.prefeditor.prefwindow;
 import gx.tilix.preferences;
+import gx.tilix.shortcuts;
 
 // Differs from the GTK 3 version so that both can run at the same time
 enum APPLICATION_ID = "com.gexperts.Tilix.Gtk4";
@@ -29,51 +34,7 @@ private enum CMD_WORKING_DIRECTORY = "working-directory";
 private enum CMD_COMMAND = "command";
 private enum CMD_SESSION = "session";
 private enum CMD_QUAKE = "quake";
-
-private struct Shortcut {
-    string action;
-    string key;
-}
-
-// Actions and the settings key that holds their shortcut
-private immutable Shortcut[] shortcuts = [
-    Shortcut("win.new-window", "app-new-window"),
-    Shortcut("win.fullscreen", "win-fullscreen"),
-    Shortcut("win.copy", "terminal-copy"),
-    Shortcut("win.copy-as-html", "terminal-copy-as-html"),
-    Shortcut("win.paste", "terminal-paste"),
-    Shortcut("win.paste-primary", "terminal-paste-primary"),
-    Shortcut("win.select-all", "terminal-select-all"),
-    Shortcut("win.reset", "terminal-reset"),
-    Shortcut("win.reset-and-clear", "terminal-reset-and-clear"),
-    Shortcut("win.zoom-in", "terminal-zoom-in"),
-    Shortcut("win.zoom-out", "terminal-zoom-out"),
-    Shortcut("win.zoom-normal", "terminal-zoom-normal"),
-    Shortcut("win.new-session", "app-new-session"),
-] ~ sameNameShortcuts(["terminal-close", "terminal-maximize", "terminal-read-only",
-    "terminal-sync-input-override", "terminal-title-style", "session-add-right", "session-add-down", "session-add-auto",
-    "session-close", "session-name", "session-open", "session-save", "session-save-as", "session-synchronize-input",
-    "session-switch-to-next-terminal", "session-switch-to-previous-terminal",
-    "session-switch-to-terminal-up", "session-switch-to-terminal-down",
-    "session-switch-to-terminal-left", "session-switch-to-terminal-right",
-    "session-resize-terminal-up", "session-resize-terminal-down",
-    "session-resize-terminal-left", "session-resize-terminal-right",
-    "win-view-sidebar", "win-switch-to-next-session", "win-switch-to-previous-session",
-    "win-reorder-next-session", "win-reorder-previous-session"])
-    ~ numberedShortcuts("session-switch-to-terminal-") ~ numberedShortcuts("win-switch-to-session-");
-
-/// For window actions that are named like their key
-private Shortcut[] sameNameShortcuts(const string[] keys) pure {
-    Shortcut[] result;
-    foreach (key; keys) result ~= Shortcut("win." ~ key, key);
-    return result;
-}
-
-private Shortcut[] numberedShortcuts(string prefix) pure {
-    string[] keys;
-    foreach (digit; "0123456789") keys ~= prefix ~ digit;
-    return sameNameShortcuts(keys);
-}
+private enum CMD_PREFERENCES = "preferences";
 
 class Tilix : Application {
 
@@ -81,6 +42,7 @@ private:
     Settings gsSettings;
     Settings gsShortcuts;
     Settings gsDesktop;
+    PreferencesWindow preferencesWindow;
 
     void onStartup() {
         gsSettings = new Settings(SETTINGS_ID);
@@ -97,17 +59,36 @@ private:
 
         gsShortcuts = new Settings(SETTINGS_KEY_BINDINGS_ID);
         gsShortcuts.connectChanged(null, delegate(string key) {
-            foreach (shortcut; shortcuts) {
-                if (shortcut.key == key) updateShortcut(shortcut);
-            }
+            updateShortcuts(key);
         });
-        foreach (shortcut; shortcuts) updateShortcut(shortcut);
+        updateShortcuts(null);
+
+        SimpleAction preferences = new SimpleAction("preferences");
+        preferences.connectActivate(delegate(Variant parameter) { showPreferences(); });
+        addAction(preferences);
+        SimpleAction editProfile = new SimpleAction("edit-profile", new VariantType("s"));
+        editProfile.connectActivate(delegate(Variant parameter) { showPreferences(parameter.getString()); });
+        addAction(editProfile);
     }
 
-    void updateShortcut(Shortcut shortcut) {
-        string accelerator = gsShortcuts.getString(shortcut.key);
-        bool disabled = accelerator.length == 0 || accelerator == "disabled";
-        setAccelsForAction(shortcut.action, disabled ? [] : [accelerator]);
+    /// Updates the shortcut with the given key, or all of them if it is null
+    void updateShortcuts(string key) {
+        foreach (group; shortcutGroups) {
+            foreach (shortcut; group.shortcuts) {
+                if (key !is null && shortcut.key != key) continue;
+                string accelerator = gsShortcuts.getString(shortcut.key);
+                setAccelsForAction(shortcut.action, isShortcutEnabled(accelerator) ? [accelerator] : []);
+            }
+        }
+    }
+
+    /// Shows the preferences, with the profile selected if it is not null
+    void showPreferences(string profileUUID = null) {
+        // It could cover the window
+        AppWindow quakeWindow = getQuakeWindow();
+        if (quakeWindow !is null && quakeWindow.getVisible()) quakeWindow.toggleQuake();
+        if (preferencesWindow is null) preferencesWindow = new PreferencesWindow(this);
+        preferencesWindow.present(profileUUID);
     }
 
     void updateThemeVariant() {
@@ -129,6 +110,11 @@ private:
 
     int onCommandLine(ApplicationCommandLine commandLine) {
         VariantDict options = commandLine.getOptionsDict();
+        if (options.contains(CMD_PREFERENCES)) {
+            showPreferences();
+            commandLine.done();
+            return 0;
+        }
         bool quake = options.contains(CMD_QUAKE);
         AppWindow quakeWindow = quake ? getQuakeWindow() : null;
         if (quakeWindow !is null) {
@@ -169,6 +155,8 @@ public:
             "Open a saved session, can be used more than once", "FILE");
         addMainOption(CMD_QUAKE, 'q', OptionFlags.None, OptionArg.None,
             "Show or hide the window in Quake mode, it is created if there is none", null);
+        addMainOption(CMD_PREFERENCES, '\0', OptionFlags.None, OptionArg.None,
+            "Show the preferences instead of opening a window", null);
         connectStartup(&onStartup);
         connectCommandLine(&onCommandLine);
     }

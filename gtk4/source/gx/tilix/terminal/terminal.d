@@ -136,6 +136,7 @@ private:
     gulong profileHandler;
     Settings gsProfile;
     Settings gsDesktop;
+    Settings gsProfileList;
 
     string uuid;
     string _profileUUID;
@@ -257,6 +258,8 @@ private:
         synchronizeInputAction = addTerminalAction(group,
             SimpleAction.newStateful("synchronize-input", null, new Variant(true)),
             (parameter) { toggleSynchronizeInput(); });
+        addTerminalAction(group, new SimpleAction("edit-profile"),
+            (parameter) { activateAction("app.edit-profile", new Variant(_profileUUID)); });
         addTerminalAction(group, new SimpleAction("title"), (parameter) {
             promptText(cast(Window) getRoot(), "Terminal Title",
                 overrideTitle.length > 0 ? overrideTitle : gsProfile.getString("terminal-title"), (title) {
@@ -287,7 +290,10 @@ private:
         stateMenu.append("Read-Only", "terminal.read-only");
         stateMenu.append("Synchronize Input", "terminal.synchronize-input");
         Menu menu = new Menu();
+        Menu editMenu = new Menu();
+        editMenu.append("Edit Profile", "terminal.edit-profile");
         menu.appendSection("Profile", profileMenu);
+        menu.appendSection(null, editMenu);
         menu.appendSection(null, titleMenu);
         menu.appendSection(null, stateMenu);
         titleBar = new TitleBar(menu, &updateProfileMenu, {
@@ -323,7 +329,7 @@ private:
     void updateProfileMenu() {
         profileMenu.removeAll();
         foreach (profile; getProfileUUIDs()) {
-            string name = getProfileSettings(profile).getString("visible-name");
+            string name = getProfileName(profile);
             MenuItem item = new MenuItem(name.replace("_", "__"), null);
             item.setActionAndTargetValue("terminal.profile", new Variant(profile));
             profileMenu.appendItem(item);
@@ -664,6 +670,12 @@ public:
             gsSettings.connectChanged("terminal-title-show-when-single", delegate(string key) { updateTitleBar(); })
         ];
         disconnectOnShutdown(gsSettings, handlers);
+        gsProfileList = new Settings(SETTINGS_PROFILE_LIST_ID);
+        handlers = [gsProfileList.connectChanged("list", delegate(string key) {
+            // It was deleted
+            if (!isProfile(_profileUUID)) setProfile(getDefaultProfileUUID());
+        })];
+        disconnectOnShutdown(gsProfileList, handlers);
         if (gsDesktop !is null) {
             handlers = [gsDesktop.connectChanged("monospace-font-name", delegate(string key) { updateFont(); })];
             disconnectOnShutdown(gsDesktop, handlers);

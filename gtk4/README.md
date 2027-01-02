@@ -38,8 +38,9 @@ window keeps the keyboard focus until it is hidden, so the option to hide it whe
 - [x] Header bar and terminal title bars, including switching profiles and the window styles
 - [x] Moving terminals by dragging their title bar, to other windows, out of the window or to other sessions if tabs are used
 - [x] Quake mode with `--quake`
+- [x] Preferences for everything above, including profiles, color schemes and shortcuts. Settings for missing features are
+  not shown
 - [ ] Find, editing the window title, selecting the encoding
 - [ ] Transparency, background image, badges
 - [ ] Custom links, triggers, notifications, password manager, bookmarks
-- [ ] Preferences
 - [ ] Translations, Flatpak support, Meson build
