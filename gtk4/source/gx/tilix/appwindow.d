@@ -16,9 +16,12 @@ import gid.core.basictypes : gulong;
 import gid.gio.async_result : AsyncResult;
 import gid.gio.file : File;
 import gid.gio.list_store : ListStore;
+import gid.gio.menu : Menu;
 import gid.gio.settings : Settings;
 import gid.gio.simple_action : SimpleAction;
 import gid.glib.error : ErrorWrap;
+import gid.glib.global : idleAdd;
+import gid.glib.types : PRIORITY_DEFAULT_IDLE, SOURCE_REMOVE;
 import gid.glib.variant : Variant;
 import gid.gobject.global : signalHandlerDisconnect;
 import gid.gobject.object : ObjectWrap;
@@ -28,7 +31,9 @@ import gid.gtk.box : Box;
 import gid.gtk.button : Button;
 import gid.gtk.file_dialog : FileDialog;
 import gid.gtk.file_filter : FileFilter;
+import gid.gtk.header_bar : HeaderBar;
 import gid.gtk.label : Label;
+import gid.gtk.menu_button : MenuButton;
 import gid.gtk.notebook : Notebook;
 import gid.gtk.types : Orientation, PositionType;
 import gid.gtk.widget : Widget;
@@ -93,6 +98,12 @@ private:
         addTerminalAction("zoom-normal", (terminal) { terminal.zoomNormal(); });
         addSessionAction("terminal-close", &confirmCloseTerminal);
         addSessionAction("terminal-maximize", (session) { session.toggleMaximized(); });
+
+        addTerminalAction("terminal-read-only", (terminal) { terminal.toggleReadOnly(); });
+        addTerminalAction("terminal-sync-input-override", (terminal) { terminal.toggleSynchronizeInput(); });
+        addWindowAction("terminal-title-style", {
+            gsSettings.setEnum("terminal-title-style", (gsSettings.getEnum("terminal-title-style") + 1) % (TitleStyle.max + 1));
+        });
 
         addSessionAction("session-add-right", (session) { session.splitTerminal(Orientation.Horizontal); });
         addSessionAction("session-add-down", (session) { session.splitTerminal(Orientation.Vertical); });
@@ -184,6 +195,7 @@ private:
             if (session is currentSession) updateTitle();
         };
         session.onClose = delegate() { closeSession(session); };
+        session.onDetachTerminal = delegate(Terminal terminal) { detachTerminal(session, terminal); };
 
         int page = notebook.appendPage(session, tab);
         notebook.setTabReorderable(session, true);
@@ -191,6 +203,94 @@ private:
         notebook.setShowTabs(notebook.getNPages() > 1);
         notebook.setCurrentPage(page);
         session.focusRestore();
+    }
+
+    void detachTerminal(Session session, Terminal terminal) {
+        // It already has its own window
+        if (session.terminalCount == 1 && notebook.getNPages() == 1) return;
+        string name = session.sessionName;
+        session.takeTerminal(terminal);
+        new AppWindow(getApplication(), new Session(name, gsSettings.getBoolean("enable-wide-handle"), terminal)).present();
+    }
+
+    Button createHeaderButton(string icon, string tooltip, string action) {
+        Button button = Button.newFromIconName(icon);
+        button.setFocusOnClick(false);
+        button.setTooltipText(tooltip);
+        button.setActionName(action);
+        return button;
+    }
+
+    HeaderBar createHeaderBar() {
+        Menu menu = new Menu();
+        menu.append("New Window", "win.new-window");
+        Menu fileMenu = new Menu();
+        fileMenu.append("Open Session…", "win.session-open");
+        fileMenu.append("Save Session", "win.session-save");
+        fileMenu.append("Save Session As…", "win.session-save-as");
+        menu.appendSection(null, fileMenu);
+        Menu sessionMenu = new Menu();
+        sessionMenu.append("Rename Session…", "win.session-name");
+        sessionMenu.append("Synchronize Input", "win.session-synchronize-input");
+        sessionMenu.append("Close Session", "win.session-close");
+        menu.appendSection(null, sessionMenu);
+        MenuButton menuButton = new MenuButton();
+        menuButton.setIconName("open-menu-symbolic");
+        menuButton.setTooltipText("Menu");
+        menuButton.setFocusOnClick(false);
+        menuButton.setMenuModel(menu);
+        menuButton.getPopover().connectClosed(delegate() {
+            // After the menu gave the focus back to the button
+            idleAdd(PRIORITY_DEFAULT_IDLE, delegate() {
+                Session session = currentSession;
+                if (session !is null) session.focusRestore();
+                return SOURCE_REMOVE;
+            });
+        });
+
+        HeaderBar header = new HeaderBar();
+        header.packStart(createHeaderButton("tab-new-symbolic", "New Session", "win.new-session"));
+        header.packStart(createHeaderButton("tilix-add-horizontal-symbolic", "Split Right", "win.session-add-right"));
+        header.packStart(createHeaderButton("tilix-add-vertical-symbolic", "Split Down", "win.session-add-down"));
+        header.packEnd(menuButton);
+        return header;
+    }
+
+    /// Places the header bar and the sessions as chosen in the preferences
+    void createUI() {
+        notebook = new Notebook();
+        notebook.setShowBorder(false);
+        notebook.setScrollable(true);
+        // Keyboard input belongs in the terminals
+        notebook.setFocusable(false);
+        notebook.connectSwitchPage(delegate(Widget page, uint index) { onSessionSwitched(); }, Yes.After);
+        notebook.connectPageReordered(delegate(Widget page, uint index) { updateTitle(); });
+
+        final switch (cast(WindowStyle) gsSettings.getEnum("window-style")) {
+            case WindowStyle.NORMAL:
+                setTitlebar(createHeaderBar());
+                setChild(notebook);
+                break;
+            case WindowStyle.DISABLE_CSD:
+                HeaderBar header = createHeaderBar();
+                header.addCssClass("tilix-toolbar");
+                header.setShowTitleButtons(false);
+                // The decoration already shows the title
+                header.setTitleWidget(new Label());
+                notebook.setVexpand(true);
+                Box box = new Box(Orientation.Vertical, 0);
+                box.append(header);
+                box.append(notebook);
+                setChild(box);
+                break;
+            case WindowStyle.DISABLE_CSD_HIDE_TOOLBAR:
+                setChild(notebook);
+                break;
+            case WindowStyle.BORDERLESS:
+                setDecorated(false);
+                setChild(notebook);
+                break;
+        }
     }
 
     void closeSession(Session session) {
@@ -381,7 +481,27 @@ private:
         return getSession(notebook.getCurrentPage());
     }
 
+    /// Creates a window without sessions, which has to get one right away
+    this(Application application) {
+        super(application);
+        setTitle(APPLICATION_NAME);
+        // F10 would open a menu instead of reaching the program in the terminal
+        setHandleMenubarAccel(false);
+        gsSettings = new Settings(SETTINGS_ID);
+        settingsHandler = gsSettings.connectChanged(null, delegate(string key) { applyPreference(key); });
+        createActions();
+        createUI();
+        applyPreference("tab-position");
+        connectCloseRequest(&onCloseRequest);
+    }
+
 public:
+
+    /// Create a window for an existing session
+    this(Application application, Session session) {
+        this(application);
+        addSession(session);
+    }
 
     /**
      * Params:
@@ -391,24 +511,7 @@ public:
      *  sessionFiles = Saved sessions to open instead of a new one
      */
     this(Application application, string workingDir, string command = null, string[] sessionFiles = null) {
-        super(application);
-        setTitle(APPLICATION_NAME);
-        createActions();
-
-        notebook = new Notebook();
-        notebook.setShowBorder(false);
-        notebook.setScrollable(true);
-        // Keyboard input belongs in the terminals
-        notebook.setFocusable(false);
-        notebook.connectSwitchPage(delegate(Widget page, uint index) { onSessionSwitched(); }, Yes.After);
-        notebook.connectPageReordered(delegate(Widget page, uint index) { updateTitle(); });
-        setChild(notebook);
-
-        gsSettings = new Settings(SETTINGS_ID);
-        settingsHandler = gsSettings.connectChanged(null, delegate(string key) { applyPreference(key); });
-        applyPreference("tab-position");
-        connectCloseRequest(&onCloseRequest);
-
+        this(application);
         foreach (file; sessionFiles) openSession(file);
         if (notebook.getNPages() == 0) addSession(createSession(null, workingDir, command));
     }

@@ -5,6 +5,10 @@
     "targetType": "executable",
     "mainSourceFile": "source/app.d",
     "sourceFiles": ["../source/gx/tilix/terminal/util.d"],
+    "preGenerateCommands": [
+        "glib-compile-resources --sourcedir=$PACKAGE_DIR/resources --sourcedir=$PACKAGE_DIR/../data/resources --target=$PACKAGE_DIR/resources/tilix-gtk4.gresource $PACKAGE_DIR/resources/tilix-gtk4.gresource.xml"
+    ],
+    "stringImportPaths": ["resources"],
     "dependencies": {
         "gid:gtk4": {
             "repository": "git+https://github.com/Kymorphia/gid.git",

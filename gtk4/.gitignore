@@ -1,3 +1,4 @@
 .dub/
 tilix-gtk4
 *-test-*
+resources/*.gresource

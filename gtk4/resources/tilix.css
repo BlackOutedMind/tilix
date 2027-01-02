@@ -1,0 +1,30 @@
+.terminal-titlebar {
+    background-color: @theme_bg_color;
+    border-bottom: 1px solid @borders;
+}
+
+.terminal-titlebar button {
+    border-radius: 0;
+    min-height: 24px;
+    padding: 2px 8px;
+}
+
+.terminal-titlebar > image,
+.terminal-titlebar > spinner {
+    margin: 0 8px;
+}
+
+.terminal-titlebar:not(.focused) > menubutton {
+    opacity: 0.55;
+}
+
+.terminal-titlebar.compact button {
+    min-height: 16px;
+    padding: 0 6px;
+}
+
+/* Header bar that is not part of the decoration of the window */
+.tilix-toolbar {
+    border-bottom: 1px solid @borders;
+    box-shadow: none;
+}

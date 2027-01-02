@@ -24,14 +24,20 @@ enum SETTINGS_DESKTOP_ID = "org.gnome.desktop.interface";
 // Values of the enums in the settings schema
 enum ThemeVariant { SYSTEM = 0, LIGHT = 1, DARK = 2 }
 enum BellMode { NONE = 0, SOUND = 1, ICON = 2, ICON_SOUND = 3 }
+enum TitleStyle { NORMAL = 0, SMALL = 1, NONE = 2 }
+enum WindowStyle { NORMAL = 0, DISABLE_CSD = 1, DISABLE_CSD_HIDE_TOOLBAR = 2, BORDERLESS = 3 }
 enum ExitAction { CLOSE = 0, RESTART = 1, HOLD = 2 }
 
 string getDefaultProfileUUID() {
     return new Settings(SETTINGS_PROFILE_LIST_ID).getString("default");
 }
 
+string[] getProfileUUIDs() {
+    return new Settings(SETTINGS_PROFILE_LIST_ID).getStrv("list");
+}
+
 bool isProfile(string uuid) {
-    return new Settings(SETTINGS_PROFILE_LIST_ID).getStrv("list").canFind(uuid);
+    return getProfileUUIDs().canFind(uuid);
 }
 
 Settings getProfileSettings(string uuid) {

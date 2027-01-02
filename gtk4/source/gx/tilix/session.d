@@ -5,7 +5,7 @@
 
 module gx.tilix.session;
 
-import std.algorithm : max, min, remove;
+import std.algorithm : canFind, max, min, remove;
 import std.array : replace;
 import std.conv : to;
 import std.json;
@@ -15,6 +15,7 @@ import gid.graphene.rect : Rect;
 import gid.gtk.box : Box;
 import gid.gtk.types : Orientation;
 import gid.gtk.widget : Widget;
+import gid.gtk.window : Window;
 
 import gx.tilix.terminal.terminal;
 import gx.tilix.terminalpaned;
@@ -51,20 +52,120 @@ private:
 
     Terminal createTerminal(string profileUUID) {
         Terminal terminal = new Terminal(profileUUID);
+        addTerminal(terminal);
+        return terminal;
+    }
+
+    /// Makes the terminal part of the session, except for placing it
+    void addTerminal(Terminal terminal) {
         terminal.onTitleChanged = delegate() {
             if (terminal is currentTerminal) notifyChanged();
         };
         terminal.onFocused = delegate() {
+            // Moving widgets can briefly focus one that is hidden
+            if (maximizedTerminal !is null && terminal !is maximizedTerminal) return;
             currentTerminal = terminal;
             mruTerminals = mruTerminals.remove!(t => t is terminal) ~ terminal;
             notifyChanged();
         };
         terminal.onClose = delegate() { closeTerminal(terminal); };
         terminal.onInput = delegate(string text) { onTerminalInput(terminal, text); };
+        terminal.onDropped = delegate(Terminal source, Side side) { moveTerminal(source, terminal, side); };
+        terminal.onDetach = delegate() {
+            if (onDetachTerminal !is null) onDetachTerminal(terminal);
+        };
         terminals ~= terminal;
-        terminal.terminalID = terminals.length;
         if (currentTerminal is null) currentTerminal = terminal;
-        return terminal;
+        updateTerminals();
+    }
+
+    /// Tells the terminals about everything in the session that they show
+    void updateTerminals() {
+        foreach (i, terminal; terminals) {
+            terminal.updateSessionState(i + 1, terminals.length == 1, terminal is maximizedTerminal, _synchronizeInput);
+        }
+    }
+
+    /// Splits the space of a terminal to place another one next to it
+    void insertTerminal(Terminal terminal, Terminal destination, Side side) {
+        TerminalPaned paned = createPaned(side == Side.LEFT || side == Side.RIGHT
+            ? Orientation.Horizontal : Orientation.Vertical);
+        bool first = side == Side.LEFT || side == Side.TOP;
+        replaceWidget(destination, paned);
+        paned.setStartChild(first ? terminal : destination);
+        paned.setEndChild(first ? destination : terminal);
+    }
+
+    /// Moves a terminal, which can be from a different session, next to one of this session
+    void moveTerminal(Terminal source, Terminal destination, Side side) {
+        if (source is destination) return;
+        if (terminals.canFind!(t => t is source)) {
+            restore();
+            unparentTerminal(source);
+        } else {
+            Session session = getSession(source);
+            if (session is null) return;
+            restore();
+            session.takeTerminal(source);
+            addTerminal(source);
+        }
+        insertTerminal(source, destination, side);
+        source.focusTerminal();
+    }
+
+    static Session getSession(Widget widget) {
+        while (widget !is null) {
+            Session session = cast(Session) widget;
+            if (session !is null) return session;
+            widget = widget.getParent();
+        }
+        return null;
+    }
+
+    /// Takes the widget out, the splitter it was in is replaced by what was next to it
+    void unparentTerminal(Terminal terminal) {
+        // GTK can't handle that the focused widget is taken out of a splitter. The caller focuses a terminal afterwards.
+        Window window = cast(Window) getRoot();
+        if (window !is null && getMapped()) window.setFocus(null);
+
+        TerminalPaned paned = cast(TerminalPaned) terminal.getParent();
+        if (paned is null) {
+            remove(terminal);
+            return;
+        }
+        Widget other = paned.getStartChild() is terminal ? paned.getEndChild() : paned.getStartChild();
+        paned.setStartChild(null);
+        paned.setEndChild(null);
+        replaceWidget(paned, other);
+    }
+
+    void removeTerminal(Terminal terminal) {
+        Terminal maximized = maximizedTerminal;
+        restore();
+
+        size_t index = terminal.terminalID - 1;
+        bool wasCurrent = terminal is currentTerminal;
+        terminals = terminals.remove(index);
+        mruTerminals = mruTerminals.remove!(t => t is terminal);
+
+        // Decide this first, removing the widget can move the focus
+        Terminal next = currentTerminal;
+        if (terminals.length == 0) {
+            next = null;
+        } else if (wasCurrent) {
+            next = mruTerminals.length > 0 ? mruTerminals[$ - 1] : terminals[min(index, $ - 1)];
+        }
+
+        unparentTerminal(terminal);
+        terminal.clearCallbacks();
+
+        currentTerminal = next;
+        if (next is null) return;
+        updateTerminals();
+        if (maximized !is null && maximized !is terminal) maximize(maximized);
+        // Moving the sibling takes the focus away from it. Don't take it from other sessions though.
+        if (getMapped()) focusTerminal(next);
+        notifyChanged();
     }
 
     TerminalPaned createPaned(Orientation orientation) {
@@ -135,11 +236,11 @@ private:
 
     void onTerminalInput(Terminal source, string text) {
         // Passing it on counts as input of the other terminals too
-        if (!_synchronizeInput || synchronizing || source !is currentTerminal) return;
+        if (!_synchronizeInput || synchronizing || !source.synchronizeInput || source !is currentTerminal) return;
         synchronizing = true;
         scope (exit) synchronizing = false;
         foreach (terminal; terminals) {
-            if (terminal !is source) terminal.sendInput(text);
+            if (terminal !is source && terminal.synchronizeInput) terminal.sendInput(text);
         }
     }
 
@@ -147,6 +248,7 @@ private:
         if (terminals.length < 2) return;
         maximizedTerminal = terminal;
         setSiblingsVisible(terminal, false);
+        updateTerminals();
         notifyChanged();
     }
 
@@ -154,6 +256,7 @@ private:
         if (maximizedTerminal is null) return;
         setSiblingsVisible(maximizedTerminal, true);
         maximizedTerminal = null;
+        updateTerminals();
         notifyChanged();
     }
 
@@ -255,6 +358,9 @@ public:
     /// Called when the last terminal has been closed
     void delegate() onClose;
 
+    /// Called when a terminal should move to a new window
+    void delegate(Terminal terminal) onDetachTerminal;
+
     /// File that the session was loaded from or saved to
     string filename;
 
@@ -273,6 +379,13 @@ public:
         Terminal terminal = createTerminal(profileUUID);
         append(terminal);
         terminal.spawn(workingDir, command);
+    }
+
+    /// Create a session with a terminal that was taken from another one
+    this(string name, bool wideHandle, Terminal terminal) {
+        this(name, wideHandle);
+        addTerminal(terminal);
+        append(terminal);
     }
 
     /**
@@ -310,6 +423,7 @@ public:
     void shutdown() {
         onChanged = null;
         onClose = null;
+        onDetachTerminal = null;
         foreach (terminal; terminals) terminal.shutdown();
         terminals = null;
         mruTerminals = null;
@@ -322,10 +436,7 @@ public:
         restore();
         Terminal source = currentTerminal;
         Terminal terminal = createTerminal(source.profileUUID);
-        TerminalPaned paned = createPaned(orientation);
-        replaceWidget(source, paned);
-        paned.setStartChild(source);
-        paned.setEndChild(terminal);
+        insertTerminal(terminal, source, orientation == Orientation.Horizontal ? Side.RIGHT : Side.BOTTOM);
         terminal.spawn(source.currentDirectory, null);
         terminal.focusTerminal();
     }
@@ -337,46 +448,15 @@ public:
     }
 
     void closeTerminal(Terminal terminal) {
-        Terminal maximized = maximizedTerminal;
-        restore();
-
-        size_t index = terminal.terminalID - 1;
-        bool wasCurrent = terminal is currentTerminal;
-        terminals = terminals.remove(index);
-        foreach (i, t; terminals) t.terminalID = i + 1;
-        mruTerminals = mruTerminals.remove!(t => t is terminal);
-
-        // Decide this first, removing the widget can move the focus
-        Terminal next = currentTerminal;
-        if (terminals.length == 0) {
-            next = null;
-        } else if (wasCurrent) {
-            next = mruTerminals.length > 0 ? mruTerminals[$ - 1] : terminals[min(index, $ - 1)];
-        }
-
-        // GTK can't handle that the focused widget goes away together with its splitter
-        if (next !is null && getMapped()) next.focusTerminal();
-
-        TerminalPaned paned = cast(TerminalPaned) terminal.getParent();
-        if (paned is null) {
-            remove(terminal);
-        } else {
-            Widget other = paned.getStartChild() is terminal ? paned.getEndChild() : paned.getStartChild();
-            paned.setStartChild(null);
-            paned.setEndChild(null);
-            replaceWidget(paned, other);
-        }
+        removeTerminal(terminal);
         terminal.shutdown();
+        if (terminals.length == 0 && onClose !is null) onClose();
+    }
 
-        currentTerminal = next;
-        if (next is null) {
-            if (onClose !is null) onClose();
-            return;
-        }
-        if (maximized !is null && maximized !is terminal) maximize(maximized);
-        // Moving the sibling takes the focus away from it. Don't take it from other sessions though.
-        if (getMapped()) focusTerminal(next);
-        notifyChanged();
+    /// Removes a terminal without ending what runs in it
+    void takeTerminal(Terminal terminal) {
+        removeTerminal(terminal);
+        if (terminals.length == 0 && onClose !is null) onClose();
     }
 
     void toggleMaximized() {
@@ -509,6 +589,11 @@ public:
 
     @property void synchronizeInput(bool value) {
         _synchronizeInput = value;
+        updateTerminals();
+    }
+
+    @property size_t terminalCount() {
+        return terminals.length;
     }
 
     /// Null only once the session has been closed

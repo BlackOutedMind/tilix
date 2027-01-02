@@ -8,12 +8,13 @@ module gx.tilix.terminal.terminal;
 import core.sys.posix.signal : kill, SIGHUP;
 import core.sys.posix.sys.types : pid_t;
 
-import std.algorithm : clamp;
+import std.algorithm : clamp, min;
 import std.array : replace, split;
 import std.conv : to;
 import std.experimental.logger;
 import std.file : readLink, readText;
 import std.json;
+import std.math : abs;
 import std.process : environment;
 import std.regex : matchFirst, regex;
 import std.socket : Socket;
@@ -21,26 +22,48 @@ import std.string : lastIndexOf, strip;
 import std.typecons : Yes;
 import std.uuid : randomUUID;
 
+import gid.cairo.context : Context;
 import gid.core.basictypes : gulong;
+import gid.gdk.content_provider : ContentProvider;
+import gid.gdk.drag : Drag;
+import gid.gdk.paintable : Paintable;
 import gid.gdk.rgba : RGBA;
+import gid.gdk.types : BUTTON_MIDDLE, BUTTON_PRIMARY, DragAction, DragCancelReason;
 import gid.gio.file : File;
 import gid.gio.menu : Menu;
+import gid.gio.menu_item : MenuItem;
 import gid.gio.settings : Settings;
+import gid.gio.simple_action : SimpleAction;
+import gid.gio.simple_action_group : SimpleActionGroup;
 import gid.glib.error : ErrorWrap;
-import gid.glib.global : idleAdd, shellParseArgv;
+import gid.glib.global : idleAdd, markupEscapeText, shellParseArgv;
 import gid.glib.types : Pid, PRIORITY_DEFAULT_IDLE, SOURCE_REMOVE, SpawnFlags;
+import gid.glib.variant : Variant;
+import gid.glib.variant_type : VariantType;
 import gid.gobject.global : signalHandlerDisconnect;
-import gid.gobject.object : ObjectWrap;
+import gid.gobject.object : DigSubclass, ObjectWrap;
+import gid.gobject.value : Value;
+import gid.gtk.adjustment : Adjustment;
 import gid.gtk.box : Box;
+import gid.gtk.drag_source : DragSource;
+import gid.gtk.drawing_area : DrawingArea;
+import gid.gtk.drop_target : DropTarget;
 import gid.gtk.event_controller_focus : EventControllerFocus;
+import gid.gtk.gesture_click : GestureClick;
+import gid.gtk.overlay : Overlay;
 import gid.gtk.scrolled_window : ScrolledWindow;
 import gid.gtk.settings : GtkSettings = Settings;
-import gid.gtk.types : Orientation, PolicyType;
+import gid.gtk.snapshot : Snapshot;
+import gid.gtk.types : Orientation, PolicyType, PropagationPhase;
+import gid.gtk.widget_paintable : WidgetPaintable;
+import gid.gtk.window : Window;
 import gid.pango.font_description : FontDescription;
 import gid.vte.terminal : VTE = Terminal;
 import gid.vte.types;
 
+import gx.tilix.dialogs;
 import gx.tilix.preferences;
+import gx.tilix.terminal.titlebar;
 import gx.tilix.terminal.util : getUserShell;
 
 private enum PALETTE_SIZE = 16;
@@ -48,6 +71,31 @@ private enum PALETTE_SIZE = 16;
 private enum ZOOM_FACTOR = 1.2;
 private enum ZOOM_MIN = 0.25;
 private enum ZOOM_MAX = 4.0;
+
+/// For changes that are not possible from within a signal
+private void runWhenIdle(void delegate() callback) {
+    idleAdd(PRIORITY_DEFAULT_IDLE, delegate() {
+        callback();
+        return SOURCE_REMOVE;
+    });
+}
+
+/// Side of a terminal that another one is placed at
+enum Side { LEFT, RIGHT, TOP, BOTTOM }
+
+/// Side that is closest to a position, which is relative to the size
+private Side getSide(double x, double y) {
+    double dx = x - 0.5, dy = y - 0.5;
+    if (abs(dx) > abs(dy)) return dx < 0 ? Side.LEFT : Side.RIGHT;
+    return dy < 0 ? Side.TOP : Side.BOTTOM;
+}
+
+unittest {
+    assert(getSide(0.1, 0.4) == Side.LEFT);
+    assert(getSide(0.9, 0.6) == Side.RIGHT);
+    assert(getSide(0.4, 0.1) == Side.TOP);
+    assert(getSide(0.6, 0.9) == Side.BOTTOM);
+}
 
 /**
  * Whether the terminal itself sent this to the program in it. This is for example the cursor position
@@ -74,15 +122,43 @@ unittest {
  */
 class Terminal : Box {
 
+    // The type identifies terminals that are dragged
+    mixin DigSubclass;
+
 private:
+    enum DRAG_ICON_WIDTH = 300;
+
     VTE vte;
     ScrolledWindow scrolledWindow;
+    TitleBar titleBar;
+    // On top of the terminal, highlights where a dragged one will be placed
+    DrawingArea dropArea;
+    bool dropHighlighted;
+    // Set when this terminal was dropped, moving the widget earlier disturbs the end of the drag
+    void delegate() moveAfterDrag;
+    Side dropSide;
 
+    Menu profileMenu;
+    SimpleAction profileAction;
+    SimpleAction readOnlyAction;
+    SimpleAction synchronizeInputAction;
+    SimpleAction maximizeAction;
+
+    Settings gsSettings;
+    gulong profileHandler;
     Settings gsProfile;
     Settings gsDesktop;
 
     string uuid;
     string _profileUUID;
+
+    // Replaces the title of the profile if it is not empty
+    string overrideTitle;
+
+    size_t _terminalID;
+    bool single = true;
+    bool synchronizeSession;
+    bool synchronizeThis = true;
 
     // Used to run the command again if the profile is set to restart it
     string workingDir;
@@ -114,31 +190,29 @@ private:
         splitMenu.append("Split Down", "win.session-add-down");
         splitMenu.append("Maximize or Restore", "win.terminal-maximize");
         menu.appendSection(null, splitMenu);
-        Menu sessionMenu = new Menu();
-        sessionMenu.append("New Session", "win.new-session");
-        sessionMenu.append("Rename Session…", "win.session-name");
-        sessionMenu.append("Open Session…", "win.session-open");
-        sessionMenu.append("Save Session", "win.session-save");
-        sessionMenu.append("Synchronize Input", "win.session-synchronize-input");
-        menu.appendSection(null, sessionMenu);
         Menu closeMenu = new Menu();
         closeMenu.append("Close", "win.terminal-close");
         menu.appendSection(null, closeMenu);
         vte.setContextMenuModel(menu);
 
-        vte.connectWindowTitleChanged(delegate() {
-            if (onTitleChanged !is null) onTitleChanged();
+        vte.connectWindowTitleChanged(delegate() { updateTitle(); });
+        vte.connectCurrentDirectoryUriChanged(delegate() { updateTitle(); });
+        vte.connectBell(delegate() {
+            int bell = gsProfile.getEnum("terminal-bell");
+            if (bell == BellMode.ICON || bell == BellMode.ICON_SOUND) titleBar.ringBell();
         });
-        vte.connectCurrentDirectoryUriChanged(delegate() {
-            if (onTitleChanged !is null) onTitleChanged();
+        vte.connectContentsChanged(delegate() {
+            if (!isScrolledToEnd()) titleBar.setNewOutput(true);
         });
         vte.connectCommit(delegate(string text) {
             if (onInput !is null && !isTerminalReply(text)) onInput(text);
         });
         EventControllerFocus focus = new EventControllerFocus();
         focus.connectEnter(delegate() {
+            titleBar.setFocused(true);
             if (onFocused !is null) onFocused();
         });
+        focus.connectLeave(delegate() { titleBar.setFocused(false); });
         vte.addController(focus);
         vte.connectChildExited(&onChildExited);
 
@@ -147,7 +221,269 @@ private:
         scrolledWindow.setPropagateNaturalWidth(true);
         scrolledWindow.setPropagateNaturalHeight(true);
         scrolledWindow.setChild(vte);
-        append(scrolledWindow);
+        scrolledWindow.getVadjustment().connectValueChanged(delegate() {
+            if (isScrolledToEnd()) titleBar.setNewOutput(false);
+        });
+
+        dropArea = new DrawingArea();
+        dropArea.setCanTarget(false);
+        dropArea.setDrawFunc(&drawDropArea);
+        dropArea.connectResize(delegate(int width, int height) {
+            // The title can contain the size, but can't be changed while sizes are being assigned
+            runWhenIdle({
+                if (!closed) updateTitle();
+            });
+        });
+        Overlay overlay = new Overlay();
+        overlay.setChild(scrolledWindow);
+        overlay.addOverlay(dropArea);
+
+        createTitleBar();
+        append(titleBar);
+        append(overlay);
+        createDropTarget();
+    }
+
+    bool isScrolledToEnd() {
+        Adjustment adjustment = scrolledWindow.getVadjustment();
+        return adjustment.getValue() >= adjustment.getUpper() - adjustment.getPageSize();
+    }
+
+    SimpleAction addTerminalAction(SimpleActionGroup group, SimpleAction action, void delegate(Variant parameter) callback) {
+        action.connectActivate(callback);
+        group.addAction(action);
+        return action;
+    }
+
+    /// The actions that the title bar needs for its terminal, which is not always the one with the focus
+    void createActions() {
+        SimpleActionGroup group = new SimpleActionGroup();
+        addTerminalAction(group, new SimpleAction("close"), (parameter) { activateForThis("win.terminal-close"); });
+        maximizeAction = addTerminalAction(group, new SimpleAction("maximize"),
+            (parameter) { activateForThis("win.terminal-maximize"); });
+        profileAction = addTerminalAction(group,
+            SimpleAction.newStateful("profile", new VariantType("s"), new Variant(_profileUUID)),
+            (parameter) { setProfile(parameter.getString()); });
+        readOnlyAction = addTerminalAction(group, SimpleAction.newStateful("read-only", null, new Variant(false)),
+            (parameter) { toggleReadOnly(); });
+        synchronizeInputAction = addTerminalAction(group,
+            SimpleAction.newStateful("synchronize-input", null, new Variant(true)),
+            (parameter) { toggleSynchronizeInput(); });
+        addTerminalAction(group, new SimpleAction("title"), (parameter) {
+            promptText(cast(Window) getRoot(), "Terminal Title",
+                overrideTitle.length > 0 ? overrideTitle : gsProfile.getString("terminal-title"), (title) {
+                    overrideTitle = title;
+                    updateTitle();
+                });
+        });
+        addTerminalAction(group, new SimpleAction("reset-title"), (parameter) {
+            overrideTitle = null;
+            updateTitle();
+        });
+        insertActionGroup("terminal", group);
+    }
+
+    /// Runs an action of the window, these use the active terminal
+    void activateForThis(string action) {
+        if (onFocused !is null) onFocused();
+        focusTerminal();
+        activateAction(action);
+    }
+
+    void createTitleBar() {
+        profileMenu = new Menu();
+        Menu titleMenu = new Menu();
+        titleMenu.append("Change Title…", "terminal.title");
+        titleMenu.append("Use Title of Profile", "terminal.reset-title");
+        Menu stateMenu = new Menu();
+        stateMenu.append("Read-Only", "terminal.read-only");
+        stateMenu.append("Synchronize Input", "terminal.synchronize-input");
+        Menu menu = new Menu();
+        menu.appendSection("Profile", profileMenu);
+        menu.appendSection(null, titleMenu);
+        menu.appendSection(null, stateMenu);
+        titleBar = new TitleBar(menu, &updateProfileMenu, {
+            runWhenIdle({
+                if (!closed) focusTerminal();
+            });
+        });
+
+        GestureClick click = new GestureClick();
+        click.setButton(0);
+        click.connectPressed(delegate(int count, double x, double y) {
+            uint button = click.getCurrentButton();
+            if (button == BUTTON_MIDDLE && gsSettings.getBoolean("middle-click-close")) {
+                activateForThis("win.terminal-close");
+            } else if (button == BUTTON_PRIMARY && count == 2 && !single) {
+                activateForThis("win.terminal-maximize");
+            } else {
+                focusTerminal();
+            }
+        });
+        titleBar.addController(click);
+
+        DragSource source = new DragSource();
+        source.setActions(DragAction.Move);
+        // The title is a button, which would keep the event for itself
+        source.setPropagationPhase(PropagationPhase.Capture);
+        source.connectPrepare(delegate ContentProvider(double x, double y) {
+            // The constructor for objects uses GObject as the type
+            Value value = new Value();
+            value.init_(Terminal._getGType());
+            value.setObject(this);
+            return ContentProvider.newForValue(value);
+        });
+        // Not taking the drag as a parameter avoids a reference to it, see below
+        source.connectDragBegin(delegate() {
+            Paintable icon = createDragIcon();
+            if (icon !is null) source.setIcon(icon, 0, 0);
+        });
+        source.connectDragCancel(delegate bool(Drag drag, DragCancelReason reason) {
+            tracef("Drag ended without a target: %s", reason);
+            // Wayland doesn't tell why a drag was cancelled, GTK reports it as an error
+            bool detach = reason != DragCancelReason.UserCancelled;
+            runWhenIdle({
+                // The picture stays on the screen for as long as the drag exists, so don't leave that to
+                // the garbage collector
+                destroy(drag);
+                // The widget can't be moved while it handles the signal
+                if (detach && !closed && onDetach !is null) onDetach();
+            });
+            return detach;
+        });
+        source.connectDragEnd(delegate() {
+            void delegate() move = moveAfterDrag;
+            moveAfterDrag = null;
+            if (move !is null) runWhenIdle(move);
+        });
+        titleBar.addController(source);
+    }
+
+    void updateProfileMenu() {
+        profileMenu.removeAll();
+        foreach (profile; getProfileUUIDs()) {
+            string name = getProfileSettings(profile).getString("visible-name");
+            MenuItem item = new MenuItem(name.replace("_", "__"), null);
+            item.setActionAndTargetValue("terminal.profile", new Variant(profile));
+            profileMenu.appendItem(item);
+        }
+    }
+
+    /// Picture of the terminal as it is now, null if there is nothing to show
+    Paintable createDragIcon() {
+        int width = getWidth(), height = getHeight();
+        if (width <= 0 || height <= 0) return null;
+        double scale = min(1.0, DRAG_ICON_WIDTH / cast(double) width);
+        Snapshot snapshot = new Snapshot();
+        new WidgetPaintable(this).getCurrentImage().snapshot(snapshot, width * scale, height * scale);
+        return snapshot.toPaintable();
+    }
+
+    void createDropTarget() {
+        DropTarget target = new DropTarget(Terminal._getGType(), DragAction.Move);
+        // Needed to know whether it is this terminal before it is dropped
+        target.setPreload(true);
+
+        DragAction update(double x, double y) {
+            Value value = target.getValue();
+            dropHighlighted = value is null || value.get!Terminal !is this;
+            dropSide = getSide(x / getWidth(), y / getHeight());
+            dropArea.queueDraw();
+            return DragAction.Move;
+        }
+
+        target.connectEnter(&update);
+        target.connectMotion(&update);
+        target.connectLeave(delegate() {
+            dropHighlighted = false;
+            dropArea.queueDraw();
+        });
+        target.connectDrop(delegate bool(Value value, double x, double y) {
+            Terminal source = value.get!Terminal;
+            Side side = getSide(x / getWidth(), y / getHeight());
+            dropHighlighted = false;
+            dropArea.queueDraw();
+            // Accept it nevertheless, otherwise it would be detached
+            if (source is this) return true;
+            source.moveAfterDrag = delegate() {
+                if (!closed && !source.closed && onDropped !is null) onDropped(source, side);
+            };
+            return true;
+        });
+        addController(target);
+    }
+
+    void drawDropArea(DrawingArea area, Context cr, int width, int height) {
+        if (!dropHighlighted) return;
+        double x = dropSide == Side.RIGHT ? width / 2.0 : 0;
+        double y = dropSide == Side.BOTTOM ? height / 2.0 : 0;
+        bool horizontal = dropSide == Side.LEFT || dropSide == Side.RIGHT;
+        cr.rectangle(x, y, horizontal ? width / 2.0 : width, horizontal ? height : height / 2.0);
+        cr.setSourceRgba(0.2, 0.5, 0.9, 0.35);
+        cr.fill();
+    }
+
+    void updateTitle() {
+        titleBar.setTitle(expandVariables(
+            overrideTitle.length > 0 ? overrideTitle : gsProfile.getString("terminal-title"), true));
+        // Notify in any case, other titles can contain different variables
+        if (onTitleChanged !is null) onTitleChanged();
+    }
+
+    void updateTitleBar() {
+        int style = gsSettings.getEnum("terminal-title-style");
+        titleBar.setVisible(style != TitleStyle.NONE
+            && (!single || gsSettings.getBoolean("terminal-title-show-when-single")));
+        if (style == TitleStyle.SMALL) titleBar.addCssClass("compact");
+        else titleBar.removeCssClass("compact");
+    }
+
+    void setInputEnabled(bool enabled) {
+        vte.setInputEnabled(enabled);
+        readOnlyAction.setState(new Variant(!enabled));
+        titleBar.setReadOnly(!enabled);
+        updateTitle();
+    }
+
+    void setSynchronizeThis(bool value) {
+        synchronizeThis = value;
+        synchronizeInputAction.setState(new Variant(value));
+        updateTitle();
+    }
+
+    void connectProfile() {
+        gsProfile = getProfileSettings(_profileUUID);
+        profileHandler = gsProfile.connectChanged(null, delegate(string key) { applyPreference(key); });
+    }
+
+    void setProfile(string profileUUID) {
+        if (profileUUID == _profileUUID) return;
+        signalHandlerDisconnect(gsProfile, profileHandler);
+        _profileUUID = profileUUID;
+        profileAction.setState(new Variant(profileUUID));
+        connectProfile();
+        applyPreferences();
+    }
+
+    string expandVariables(string text, bool markup) {
+        string value(string text) {
+            return markup && text.length > 0 ? markupEscapeText(text) : text;
+        }
+
+        string title = vte.getWindowTitle();
+        return text
+            .replace("${title}", value(title.length > 0 ? title : "Terminal"))
+            .replace("${iconTitle}", value(vte.getIconTitle()))
+            .replace("${id}", terminalID.to!string)
+            .replace("${columns}", vte.getColumnCount().to!string)
+            .replace("${rows}", vte.getRowCount().to!string)
+            .replace("${directory}", value(currentDirectory))
+            .replace("${hostname}", value(Socket.hostName))
+            .replace("${username}", value(environment.get("USER", "")))
+            .replace("${process}", value(runningProcess))
+            .replace("${status.readonly}", (!vte.getInputEnabled()).to!string)
+            .replace("${status.silence}", "false")
+            .replace("${status.input-sync}", synchronizeInput.to!string);
     }
 
     void onChildExited(int status) {
@@ -232,6 +568,9 @@ private:
                 "highlight-colors-set", "highlight-background-color", "highlight-foreground-color":
                 updateColors();
                 break;
+            case "terminal-title":
+                updateTitle();
+                break;
             case "use-system-font", "font":
                 updateFont();
                 break;
@@ -292,10 +631,9 @@ private:
         foreach (key; ["use-theme-colors", "font", "terminal-bell", "scrollback-lines", "show-scrollbar",
             "cursor-shape", "cursor-blink-mode", "text-blink-mode", "backspace-binding", "delete-binding",
             "cjk-utf8-ambiguous-width", "bold-is-bright", "scroll-on-keystroke", "scroll-on-output",
-            "cell-height-scale", "cell-width-scale", "select-by-word-chars"]) {
+            "cell-height-scale", "cell-width-scale", "select-by-word-chars", "terminal-title"]) {
             applyPreference(key);
         }
-        vte.setSize(gsProfile.getInt("default-size-columns"), gsProfile.getInt("default-size-rows"));
     }
 
     /**
@@ -314,10 +652,7 @@ private:
      */
     void disposeVTE() {
         // Not immediately as this can be called from a signal of it
-        idleAdd(PRIORITY_DEFAULT_IDLE, delegate() {
-            vte.runDispose();
-            return SOURCE_REMOVE;
-        });
+        runWhenIdle({ vte.runDispose(); });
     }
 
     void hangUp() {
@@ -344,28 +679,40 @@ public:
     /// Called when the process has exited and the terminal should be closed
     void delegate() onClose;
 
-    /// Position in the session, starts at 1
-    size_t terminalID;
+    /// Called when another terminal, possibly from a different session, should be placed next to this one
+    void delegate(Terminal source, Side side) onDropped;
+
+    /// Called when the terminal should move to a new window
+    void delegate() onDetach;
 
     /**
      * Params:
      *  profileUUID = Profile to use, the default one if it is null or doesn't exist
      */
     this(string profileUUID = null) {
-        super(Orientation.Vertical, 0);
+        super(_newDSubclassGObject(_dSubclassGType), Yes.Take);
+        setOrientation(Orientation.Vertical);
         uuid = randomUUID().toString();
         if (profileUUID.length > 0 && !isProfile(profileUUID)) {
             warningf("The profile %s does not exist, using the default one", profileUUID);
             profileUUID = null;
         }
         _profileUUID = profileUUID.length > 0 ? profileUUID : getDefaultProfileUUID();
-        gsProfile = getProfileSettings(_profileUUID);
+        gsSettings = new Settings(SETTINGS_ID);
         gsDesktop = getDesktopSettings("monospace-font-name");
+        connectProfile();
+        disconnectors ~= delegate() { signalHandlerDisconnect(gsProfile, profileHandler); };
+        createActions();
         createUI();
         applyPreferences();
+        vte.setSize(gsProfile.getInt("default-size-columns"), gsProfile.getInt("default-size-rows"));
+        updateTitleBar();
 
-        gulong[] handlers = [gsProfile.connectChanged(null, delegate(string key) { applyPreference(key); })];
-        disconnectOnShutdown(gsProfile, handlers);
+        gulong[] handlers = [
+            gsSettings.connectChanged("terminal-title-style", delegate(string key) { updateTitleBar(); }),
+            gsSettings.connectChanged("terminal-title-show-when-single", delegate(string key) { updateTitleBar(); })
+        ];
+        disconnectOnShutdown(gsSettings, handlers);
         if (gsDesktop !is null) {
             handlers = [gsDesktop.connectChanged("monospace-font-name", delegate(string key) { updateFont(); })];
             disconnectOnShutdown(gsDesktop, handlers);
@@ -439,15 +786,50 @@ public:
     void shutdown() {
         if (closed) return;
         closed = true;
-        onTitleChanged = null;
-        onFocused = null;
-        onInput = null;
-        onClose = null;
+        clearCallbacks();
         foreach (disconnect; disconnectors) disconnect();
         disconnectors = null;
         hangUp();
         scrolledWindow.setChild(null);
         if (!spawning) disposeVTE();
+    }
+
+    /// For when the terminal is taken out of its session
+    void clearCallbacks() {
+        onTitleChanged = null;
+        onFocused = null;
+        onInput = null;
+        onClose = null;
+        onDropped = null;
+        onDetach = null;
+    }
+
+    /**
+     * Tells the terminal about the session it is in
+     *
+     * Params:
+     *  terminalID = Position in the session, starts at 1
+     *  single = Whether it is the only terminal
+     *  maximized = Whether it is maximized
+     *  synchronizeSession = Whether the input of the session is synchronized
+     */
+    void updateSessionState(size_t terminalID, bool single, bool maximized, bool synchronizeSession) {
+        _terminalID = terminalID;
+        this.single = single;
+        this.synchronizeSession = synchronizeSession;
+        maximizeAction.setEnabled(!single);
+        titleBar.setMaximized(maximized);
+        titleBar.setSynchronizeInputVisible(synchronizeSession);
+        updateTitleBar();
+        updateTitle();
+    }
+
+    void toggleReadOnly() {
+        setInputEnabled(!vte.getInputEnabled());
+    }
+
+    void toggleSynchronizeInput() {
+        setSynchronizeThis(!synchronizeThis);
     }
 
     JSONValue serialize() {
@@ -458,7 +840,9 @@ public:
         value["height"] = getHeight();
         value["uuid"] = uuid;
         value["readOnly"] = !vte.getInputEnabled();
+        value["synchronizedInput"] = synchronizeThis;
         if (command.length > 0) value["overrideCommand"] = command;
+        if (overrideTitle.length > 0) value["title"] = overrideTitle;
         return value;
     }
 
@@ -467,10 +851,10 @@ public:
         workingDir = value["directory"].str;
         if ("uuid" in value) uuid = value["uuid"].str;
         if ("overrideCommand" in value) command = value["overrideCommand"].str;
-        if ("readOnly" in value) vte.setInputEnabled(!value["readOnly"].boolean);
-        foreach (key; ["title", "badge", "synchronizedInput"]) {
-            if (key in value) unsupported[key] = value[key];
-        }
+        if ("readOnly" in value) setInputEnabled(!value["readOnly"].boolean);
+        if ("synchronizedInput" in value) setSynchronizeThis(value["synchronizedInput"].boolean);
+        if ("title" in value) overrideTitle = value["title"].str;
+        if ("badge" in value) unsupported["badge"] = value["badge"];
     }
 
     /**
@@ -495,25 +879,22 @@ public:
 
     /// Replaces variables like ${title} with their values
     string getDisplayText(string text) {
-        string title = vte.getWindowTitle();
-        return text
-            .replace("${title}", title.length > 0 ? title : "Terminal")
-            .replace("${iconTitle}", vte.getIconTitle())
-            .replace("${id}", terminalID.to!string)
-            .replace("${columns}", vte.getColumnCount().to!string)
-            .replace("${rows}", vte.getRowCount().to!string)
-            .replace("${directory}", currentDirectory)
-            .replace("${hostname}", Socket.hostName)
-            .replace("${username}", environment.get("USER", ""))
-            .replace("${process}", runningProcess)
-            .replace("${status.readonly}", (!vte.getInputEnabled()).to!string)
-            .replace("${status.silence}", "false")
-            .replace("${status.input-sync}", "false");
+        return expandVariables(text, false);
     }
 
     /// Sends text as if it was typed
     void sendInput(string text) {
         if (vte.getInputEnabled()) vte.feedChild(cast(ubyte[]) text.dup);
+    }
+
+    /// Position in the session, starts at 1
+    @property size_t terminalID() {
+        return _terminalID;
+    }
+
+    /// Whether input is passed to and from the other terminals
+    @property bool synchronizeInput() {
+        return synchronizeSession && synchronizeThis;
     }
 
     @property bool isClosed() {

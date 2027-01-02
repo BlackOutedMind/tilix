@@ -5,7 +5,10 @@
 
 import std.stdio : stderr;
 
+import gid.gio.global : resourcesRegister;
+import gid.gio.resource : Resource;
 import gid.gio.settings_schema_source : SettingsSchemaSource;
+import gid.glib.bytes : Bytes;
 
 import gx.tilix.application : Tilix;
 import gx.tilix.preferences : SETTINGS_ID;
@@ -17,5 +20,6 @@ int main(string[] args) {
         stderr.writeln("The Tilix settings schema is not installed, see gtk4/README.md");
         return 1;
     }
+    resourcesRegister(Resource.newFromData(new Bytes(cast(ubyte[]) import("tilix-gtk4.gresource").dup)));
     return new Tilix().run(args);
 }

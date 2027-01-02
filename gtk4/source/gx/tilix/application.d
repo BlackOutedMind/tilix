@@ -7,13 +7,17 @@ module gx.tilix.application;
 
 import std.path : absolutePath, buildNormalizedPath;
 
+import gid.gdk.display : Display;
 import gid.gio.application_command_line : ApplicationCommandLine;
 import gid.gio.settings : Settings;
 import gid.gio.types : ApplicationFlags;
 import gid.glib.types : OptionArg, OptionFlags;
 import gid.glib.variant_dict : VariantDict;
 import gid.gtk.application : Application;
+import gid.gtk.css_provider : CssProvider;
 import gid.gtk.settings : GtkSettings = Settings;
+import gid.gtk.style_context : StyleContext;
+import gid.gtk.types : STYLE_PROVIDER_PRIORITY_APPLICATION;
 
 import gx.tilix.appwindow;
 import gx.tilix.preferences;
@@ -45,7 +49,8 @@ private immutable Shortcut[] shortcuts = [
     Shortcut("win.zoom-out", "terminal-zoom-out"),
     Shortcut("win.zoom-normal", "terminal-zoom-normal"),
     Shortcut("win.new-session", "app-new-session"),
-] ~ sameNameShortcuts(["terminal-close", "terminal-maximize", "session-add-right", "session-add-down", "session-add-auto",
+] ~ sameNameShortcuts(["terminal-close", "terminal-maximize", "terminal-read-only",
+    "terminal-sync-input-override", "terminal-title-style", "session-add-right", "session-add-down", "session-add-auto",
     "session-close", "session-name", "session-open", "session-save", "session-save-as", "session-synchronize-input",
     "session-switch-to-next-terminal", "session-switch-to-previous-terminal",
     "session-switch-to-terminal-up", "session-switch-to-terminal-down",
@@ -84,6 +89,10 @@ private:
             gsDesktop.connectChanged("color-scheme", delegate(string key) { updateThemeVariant(); });
         }
         updateThemeVariant();
+
+        CssProvider css = new CssProvider();
+        css.loadFromResource("/com/gexperts/Tilix/Gtk4/tilix.css");
+        StyleContext.addProviderForDisplay(Display.getDefault(), css, STYLE_PROVIDER_PRIORITY_APPLICATION);
 
         gsShortcuts = new Settings(SETTINGS_KEY_BINDINGS_ID);
         gsShortcuts.connectChanged(null, delegate(string key) {
