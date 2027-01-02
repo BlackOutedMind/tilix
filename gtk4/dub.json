@@ -14,6 +14,10 @@
             "repository": "git+https://github.com/Kymorphia/gid.git",
             "version": "4e243086c0fe278b748e02e2e2cd5670a55718af"
         },
+        "gid:gtk4layershell1": {
+            "repository": "git+https://github.com/Kymorphia/gid.git",
+            "version": "4e243086c0fe278b748e02e2e2cd5670a55718af"
+        },
         "gid:vte3": {
             "repository": "git+https://github.com/Kymorphia/gid.git",
             "version": "4e243086c0fe278b748e02e2e2cd5670a55718af"

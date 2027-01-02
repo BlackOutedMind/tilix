@@ -57,6 +57,7 @@ import gid.vte.types;
 
 import gx.tilix.dialogs;
 import gx.tilix.preferences;
+import gx.tilix.quake : isQuakeActive;
 import gx.tilix.terminal.titlebar;
 import gx.tilix.terminal.util : getUserShell;
 import gx.tilix.util;
@@ -708,6 +709,7 @@ public:
         }
 
         string[] env = ["TILIX_ID=" ~ uuid];
+        if (isQuakeActive()) env ~= "TILIX_QUAKE=1";
         // So that the shell shows the directory as entered if it is a symlink
         if (workingDir.length > 0) env ~= "PWD=" ~ workingDir;
 

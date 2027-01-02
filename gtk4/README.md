@@ -17,6 +17,15 @@ dub build
 The settings schema has to be installed, which is the case if Tilix itself is. Settings are shared with the GTK 3 version,
 including profiles and shortcuts, but both can run at the same time.
 
+## Quake mode
+
+`tilix-gtk4 --quake` shows or hides the Quake window, assign it to a global shortcut in the settings of the desktop.
+
+On Wayland this needs [gtk4-layer-shell](https://github.com/wmww/gtk4-layer-shell), which is loaded at runtime if it is
+installed, and a compositor that implements the layer shell protocol, such as KWin, Sway or Hyprland. GNOME Shell does
+not. There a regular window is shown and hidden instead, or run it through XWayland with `GDK_BACKEND=x11`. Under Sway the
+window keeps the keyboard focus until it is hidden, so the option to hide it when it loses the focus has no effect there.
+
 ## Status
 
 - [x] Window with a single terminal using the default profile
@@ -28,9 +37,9 @@ including profiles and shortcuts, but both can run at the same time.
 - [x] Synchronized input
 - [x] Header bar and terminal title bars, including switching profiles and the window styles
 - [x] Moving terminals by dragging their title bar, to other windows, out of the window or to other sessions if tabs are used
+- [x] Quake mode with `--quake`
 - [ ] Find, editing the window title, selecting the encoding
 - [ ] Transparency, background image, badges
 - [ ] Custom links, triggers, notifications, password manager, bookmarks
 - [ ] Preferences
-- [ ] Quake mode
 - [ ] Translations, Flatpak support, Meson build

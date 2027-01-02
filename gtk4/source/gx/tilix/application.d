@@ -28,6 +28,7 @@ enum APPLICATION_ID = "com.gexperts.Tilix.Gtk4";
 private enum CMD_WORKING_DIRECTORY = "working-directory";
 private enum CMD_COMMAND = "command";
 private enum CMD_SESSION = "session";
+private enum CMD_QUAKE = "quake";
 
 private struct Shortcut {
     string action;
@@ -118,8 +119,23 @@ private:
         GtkSettings.getDefault().gtkApplicationPreferDarkTheme = dark;
     }
 
+    AppWindow getQuakeWindow() {
+        foreach (window; getWindows()) {
+            AppWindow appWindow = cast(AppWindow) window;
+            if (appWindow !is null && appWindow.isQuake) return appWindow;
+        }
+        return null;
+    }
+
     int onCommandLine(ApplicationCommandLine commandLine) {
         VariantDict options = commandLine.getOptionsDict();
+        bool quake = options.contains(CMD_QUAKE);
+        AppWindow quakeWindow = quake ? getQuakeWindow() : null;
+        if (quakeWindow !is null) {
+            quakeWindow.toggleQuake();
+            commandLine.done();
+            return 0;
+        }
         string cwd = commandLine.getCwd();
         if (options.contains(CMD_WORKING_DIRECTORY)) {
             // Relative to where the command was run, which can be another process
@@ -132,7 +148,9 @@ private:
                 sessionFiles ~= buildNormalizedPath(absolutePath(file, commandLine.getCwd()));
             }
         }
-        new AppWindow(this, cwd, command, sessionFiles).present();
+        AppWindow window = new AppWindow(this, cwd, command, sessionFiles, quake);
+        if (quake) window.toggleQuake();
+        else window.present();
         // When run from another process that one waits for this. By default it happens when the object
         // is freed, but that is up to the garbage collector here.
         commandLine.done();
@@ -149,6 +167,8 @@ public:
             "Run the command in the terminal instead of the shell", "COMMAND");
         addMainOption(CMD_SESSION, 's', OptionFlags.None, OptionArg.StringArray,
             "Open a saved session, can be used more than once", "FILE");
+        addMainOption(CMD_QUAKE, 'q', OptionFlags.None, OptionArg.None,
+            "Show or hide the window in Quake mode, it is created if there is none", null);
         connectStartup(&onStartup);
         connectCommandLine(&onCommandLine);
     }

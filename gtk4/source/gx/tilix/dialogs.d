@@ -10,6 +10,7 @@ module gx.tilix.dialogs;
 
 import std.string : strip;
 
+import gid.gdk.types : KEY_Escape, ModifierType;
 import gid.gio.async_result : AsyncResult;
 import gid.glib.error : ErrorWrap;
 import gid.glib.global : idleAdd;
@@ -18,6 +19,7 @@ import gid.gobject.object : ObjectWrap;
 import gid.gtk.alert_dialog : AlertDialog;
 import gid.gtk.button : Button;
 import gid.gtk.entry : Entry;
+import gid.gtk.event_controller_key : EventControllerKey;
 import gid.gtk.header_bar : HeaderBar;
 import gid.gtk.window : Window;
 
@@ -73,7 +75,6 @@ void promptText(Window parent, string title, string text, void delegate(string t
     Entry entry = new Entry();
     entry.setText(text);
     entry.setWidthChars(40);
-    entry.setActivatesDefault(true);
     entry.setMarginTop(18);
     entry.setMarginBottom(18);
     entry.setMarginStart(18);
@@ -84,17 +85,26 @@ void promptText(Window parent, string title, string text, void delegate(string t
     cancel.connectClicked(delegate() { dialog.close(); });
     Button accept = Button.newWithLabel("OK");
     accept.addCssClass("suggested-action");
-    accept.connectClicked(delegate() {
+    void delegate() onDone = {
         string value = entry.getText().strip();
         dialog.close();
         if (value.length > 0) onAccept(value);
+    };
+    accept.connectClicked(onDone);
+    entry.connectActivate(onDone);
+
+    EventControllerKey key = new EventControllerKey();
+    key.connectKeyPressed(delegate bool(uint keyval, uint keycode, ModifierType state) {
+        if (keyval != KEY_Escape) return false;
+        dialog.close();
+        return true;
     });
+    dialog.addController(key);
 
     HeaderBar header = new HeaderBar();
     header.setShowTitleButtons(false);
     header.packStart(cancel);
     header.packEnd(accept);
     dialog.setTitlebar(header);
-    dialog.setDefaultWidget(accept);
     dialog.present();
 }

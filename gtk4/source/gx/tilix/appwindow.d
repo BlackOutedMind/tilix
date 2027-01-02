@@ -39,10 +39,12 @@ import gid.gtk.overlay : Overlay;
 import gid.gtk.toggle_button : ToggleButton;
 import gid.gtk.types : EventControllerScrollFlags, Orientation, PositionType;
 import gid.gtk.widget : Widget;
+import gid.gtk.window : Window;
 import gid.pango.types : EllipsizeMode;
 
 import gx.tilix.dialogs;
 import gx.tilix.preferences;
+import gx.tilix.quake;
 import gx.tilix.session;
 import gx.tilix.sidebar;
 import gx.tilix.terminal.terminal;
@@ -66,6 +68,10 @@ private:
     SideBarBackdrop sidebarBackdrop;
     SimpleAction sidebarAction;
     Label sessionPosition;
+
+    // Null for regular windows
+    Quake quake;
+    HeaderBar quakeHeader;
 
     // Set once the user has confirmed to close the window
     bool closeConfirmed;
@@ -92,7 +98,8 @@ private:
             new AppWindow(getApplication(), terminal.currentDirectory).present();
         });
         addWindowAction("fullscreen", {
-            if (isFullscreen()) unfullscreen();
+            if (quake !is null) quake.toggleFullscreen();
+            else if (isFullscreen()) unfullscreen();
             else fullscreen();
         });
 
@@ -387,6 +394,19 @@ private:
         if (!gsSettings.getBoolean("use-tabs")) content = createSidebar();
         content.setVexpand(true);
 
+        if (quake !is null && quake.isPlaced) {
+            quakeHeader = createHeaderBar();
+            quakeHeader.addCssClass("tilix-toolbar");
+            quakeHeader.setShowTitleButtons(false);
+            Box box = new Box(Orientation.Vertical, 0);
+            box.addCssClass("tilix-quake-frame");
+            box.append(quakeHeader);
+            box.append(content);
+            setChild(box);
+            applyPreference("quake-hide-headerbar");
+            return;
+        }
+
         final switch (cast(WindowStyle) gsSettings.getEnum("window-style")) {
             case WindowStyle.NORMAL:
                 setTitlebar(createHeaderBar());
@@ -498,7 +518,9 @@ private:
 
     void chooseSessionToOpen() {
         FileDialog dialog = createFileDialog("Open Session");
-        dialog.open(this, null, delegate(ObjectWrap source, AsyncResult result) {
+        Window parent = quake is null ? this : quake.setFileDialogOpen(true);
+        dialog.open(parent, null, delegate(ObjectWrap source, AsyncResult result) {
+            if (quake !is null) quake.setFileDialogOpen(false);
             try {
                 File file = dialog.openFinish(result);
                 if (file !is null) openSession(file.getPath());
@@ -538,7 +560,9 @@ private:
         } else {
             dialog.setInitialName(session.displayName.replace("/", "-") ~ ".json");
         }
-        dialog.save(this, null, delegate(ObjectWrap source, AsyncResult result) {
+        Window parent = quake is null ? this : quake.setFileDialogOpen(true);
+        dialog.save(parent, null, delegate(ObjectWrap source, AsyncResult result) {
+            if (quake !is null) quake.setFileDialogOpen(false);
             try {
                 File file = dialog.saveFinish(result);
                 if (file !is null) writeSession(session, file.getPath());
@@ -589,9 +613,16 @@ private:
             case "app-title":
                 updateTitle();
                 break;
-            case "tab-position":
+            case "tab-position", "quake-tab-position":
                 // The values in the schema match those of GTK
-                notebook.setTabPos(cast(PositionType) gsSettings.getEnum(key));
+                string positionKey = quake is null ? "tab-position" : "quake-tab-position";
+                notebook.setTabPos(cast(PositionType) gsSettings.getEnum(positionKey));
+                break;
+            case "quake-hide-headerbar":
+                if (quakeHeader !is null) {
+                    quakeHeader.setVisible(!gsSettings.getBoolean(key)
+                        && gsSettings.getEnum("window-style") < WindowStyle.DISABLE_CSD_HIDE_TOOLBAR);
+                }
                 break;
             case "sidebar-on-right":
                 if (sidebar !is null) sidebar.setOnRight(gsSettings.getBoolean(key));
@@ -600,6 +631,7 @@ private:
                 foreach (i; 0 .. notebook.getNPages()) getSession(i).setWideHandle(gsSettings.getBoolean(key));
                 break;
             default:
+                if (quake !is null) quake.applyPreference(key);
                 break;
         }
     }
@@ -609,13 +641,14 @@ private:
     }
 
     /// Creates a window without sessions, which has to get one right away
-    this(Application application) {
+    this(Application application, bool isQuake = false) {
         super(application);
         setTitle(APPLICATION_NAME);
         // F10 would open a menu instead of reaching the program in the terminal
         setHandleMenubarAccel(false);
         gsSettings = new Settings(SETTINGS_ID);
         settingsHandler = gsSettings.connectChanged(null, delegate(string key) { applyPreference(key); });
+        if (isQuake) quake = new Quake(this, gsSettings);
         createActions();
         createUI();
         applyPreference("tab-position");
@@ -636,10 +669,22 @@ public:
      *  workingDir = Directory to start the terminal in
      *  command = Command to run in the terminal instead of the shell, or null
      *  sessionFiles = Saved sessions to open instead of a new one
+     *  isQuake = Whether to create a Quake window, use toggleQuake instead of present to show it
      */
-    this(Application application, string workingDir, string command = null, string[] sessionFiles = null) {
-        this(application);
+    this(Application application, string workingDir, string command = null, string[] sessionFiles = null,
+            bool isQuake = false) {
+        this(application, isQuake);
         foreach (file; sessionFiles) openSession(file);
         if (notebook.getNPages() == 0) addSession(createSession(null, workingDir, command));
+    }
+
+    @property bool isQuake() {
+        return quake !is null;
+    }
+
+    /// Shows or hides a Quake window
+    void toggleQuake() {
+        quake.toggle();
+        if (getVisible() && !isSidebarShown) currentSession.focusRestore();
     }
 }

@@ -6,13 +6,19 @@
 module gx.tilix.util;
 
 import std.math : round;
+import std.string : fromStringz;
 
 import gid.gdk.content_provider : ContentProvider;
+import gid.gdk.display : Display;
 import gid.gdk.drag : Drag;
+import gid.gdk.monitor : MonitorWrap;
 import gid.gdk.paintable : Paintable;
+import gid.gdk.surface : Surface;
 import gid.gdk.types : DragAction, DragCancelReason;
 import gid.glib.global : idleAdd;
 import gid.glib.types : PRIORITY_DEFAULT_IDLE, SOURCE_REMOVE;
+import gid.gobject.c.functions : c_g_type_name_from_instance;
+import gid.gobject.c.types : GTypeInstance;
 import gid.gobject.object : ObjectWrap;
 import gid.gobject.value : Value;
 import gid.graphene.size : Size;
@@ -22,6 +28,21 @@ import gid.gtk.snapshot : Snapshot;
 import gid.gtk.types : PropagationPhase;
 import gid.gtk.widget : Widget;
 import gid.gtk.widget_paintable : WidgetPaintable;
+import gid.gtk.window : Window;
+
+/// Whether GTK uses X11, otherwise it is Wayland
+bool isX11() {
+    // The bindings have no class for it
+    void* display = Display.getDefault()._cPtr;
+    return fromStringz(c_g_type_name_from_instance(cast(GTypeInstance*) display)) == "GdkX11Display";
+}
+
+/// The monitor that shows most of a window, null if it is not visible
+MonitorWrap getWindowMonitor(Window window) {
+    Surface surface = window.getSurface();
+    if (surface is null || !surface.getMapped()) return null;
+    return Display.getDefault().getMonitorAtSurface(surface);
+}
 
 /// For changes that are not possible from within a signal
 void runWhenIdle(void delegate() callback) {
