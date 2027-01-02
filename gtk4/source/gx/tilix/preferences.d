@@ -9,6 +9,8 @@
  */
 module gx.tilix.preferences;
 
+import std.algorithm : canFind;
+
 import gid.gio.settings : Settings;
 import gid.gio.settings_schema_source : SettingsSchemaSource;
 
@@ -24,11 +26,15 @@ enum ThemeVariant { SYSTEM = 0, LIGHT = 1, DARK = 2 }
 enum BellMode { NONE = 0, SOUND = 1, ICON = 2, ICON_SOUND = 3 }
 enum ExitAction { CLOSE = 0, RESTART = 1, HOLD = 2 }
 
-/**
- * Returns the settings of the default profile
- */
-Settings getDefaultProfileSettings() {
-    string uuid = new Settings(SETTINGS_PROFILE_LIST_ID).getString("default");
+string getDefaultProfileUUID() {
+    return new Settings(SETTINGS_PROFILE_LIST_ID).getString("default");
+}
+
+bool isProfile(string uuid) {
+    return new Settings(SETTINGS_PROFILE_LIST_ID).getStrv("list").canFind(uuid);
+}
+
+Settings getProfileSettings(string uuid) {
     return Settings.newWithPath(SETTINGS_PROFILE_ID, SETTINGS_PROFILE_PATH ~ uuid ~ "/");
 }
 

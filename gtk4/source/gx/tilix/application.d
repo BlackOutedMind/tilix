@@ -23,6 +23,7 @@ enum APPLICATION_ID = "com.gexperts.Tilix.Gtk4";
 
 private enum CMD_WORKING_DIRECTORY = "working-directory";
 private enum CMD_COMMAND = "command";
+private enum CMD_SESSION = "session";
 
 private struct Shortcut {
     string action;
@@ -43,7 +44,30 @@ private immutable Shortcut[] shortcuts = [
     Shortcut("win.zoom-in", "terminal-zoom-in"),
     Shortcut("win.zoom-out", "terminal-zoom-out"),
     Shortcut("win.zoom-normal", "terminal-zoom-normal"),
-];
+    Shortcut("win.new-session", "app-new-session"),
+] ~ sameNameShortcuts(["terminal-close", "terminal-maximize", "session-add-right", "session-add-down", "session-add-auto",
+    "session-close", "session-name", "session-open", "session-save", "session-save-as", "session-synchronize-input",
+    "session-switch-to-next-terminal", "session-switch-to-previous-terminal",
+    "session-switch-to-terminal-up", "session-switch-to-terminal-down",
+    "session-switch-to-terminal-left", "session-switch-to-terminal-right",
+    "session-resize-terminal-up", "session-resize-terminal-down",
+    "session-resize-terminal-left", "session-resize-terminal-right",
+    "win-switch-to-next-session", "win-switch-to-previous-session",
+    "win-reorder-next-session", "win-reorder-previous-session"])
+    ~ numberedShortcuts("session-switch-to-terminal-") ~ numberedShortcuts("win-switch-to-session-");
+
+/// For window actions that are named like their key
+private Shortcut[] sameNameShortcuts(const string[] keys) pure {
+    Shortcut[] result;
+    foreach (key; keys) result ~= Shortcut("win." ~ key, key);
+    return result;
+}
+
+private Shortcut[] numberedShortcuts(string prefix) pure {
+    string[] keys;
+    foreach (digit; "0123456789") keys ~= prefix ~ digit;
+    return sameNameShortcuts(keys);
+}
 
 class Tilix : Application {
 
@@ -93,7 +117,13 @@ private:
             cwd = buildNormalizedPath(absolutePath(options.lookupValue(CMD_WORKING_DIRECTORY).getString(), cwd));
         }
         string command = options.contains(CMD_COMMAND) ? options.lookupValue(CMD_COMMAND).getString() : null;
-        new AppWindow(this, cwd, command).present();
+        string[] sessionFiles;
+        if (options.contains(CMD_SESSION)) {
+            foreach (file; options.lookupValue(CMD_SESSION).getStrv()) {
+                sessionFiles ~= buildNormalizedPath(absolutePath(file, commandLine.getCwd()));
+            }
+        }
+        new AppWindow(this, cwd, command, sessionFiles).present();
         // When run from another process that one waits for this. By default it happens when the object
         // is freed, but that is up to the garbage collector here.
         commandLine.done();
@@ -108,6 +138,8 @@ public:
             "Set the working directory of the terminal", "DIRECTORY");
         addMainOption(CMD_COMMAND, 'e', OptionFlags.None, OptionArg.String,
             "Run the command in the terminal instead of the shell", "COMMAND");
+        addMainOption(CMD_SESSION, 's', OptionFlags.None, OptionArg.StringArray,
+            "Open a saved session, can be used more than once", "FILE");
         connectStartup(&onStartup);
         connectCommandLine(&onCommandLine);
     }
